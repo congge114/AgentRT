@@ -53,8 +53,8 @@ def _build_presets(workspace_root: Path) -> list[dict[str, str]]:
     return [
         {
             "id": "parallel_fanout",
-            "title": "并行多 Agent 分支 (Fan-out / Fan-in)",
-            "description": "并发执行 3 个沙盒研究节点，汇总产物并记录耗时指标。",
+            "title": "多 Agent 同时干活再汇总",
+            "description": "同时派出 3 个小助手分别检查架构、安全和性能，最后自动合成一份总结。",
             "yaml": yaml.safe_dump(
                 {
                     "name": "parallel-multi-agent-demo",
@@ -104,8 +104,8 @@ def _build_presets(workspace_root: Path) -> list[dict[str, str]]:
         },
         {
             "id": "hitl_gate",
-            "title": "高危操作人工审批 (HITL Gate)",
-            "description": "先写入预备产物，随后在高危部署节点自动挂起落盘，等待桌面端一键批准或拒绝。",
+            "title": "重要操作先问我确认",
+            "description": "先写好草稿，到关键发布步骤会自动暂停并弹窗等你点「同意」或「拒绝」。",
             "yaml": yaml.safe_dump(
                 {
                     "name": "hitl-approval-demo",
@@ -138,8 +138,8 @@ def _build_presets(workspace_root: Path) -> list[dict[str, str]]:
         },
         {
             "id": "saga_rollback",
-            "title": "失败自动回滚 (Saga Rollback)",
-            "description": "依次写入两个文件后在第 3 步触发故障，引擎自动按逆序恢复快照并删除临时文件。",
+            "title": "出错后自动恢复原状",
+            "description": "前两步先写文件，第 3 步故意出错，演示自动把前面改过的文件全部撤销还原。",
             "yaml": yaml.safe_dump(
                 {
                     "name": "saga-rollback-demo",
@@ -176,8 +176,8 @@ def _build_presets(workspace_root: Path) -> list[dict[str, str]]:
         },
         {
             "id": "agent_loop",
-            "title": "受控自主 Agent 循环 (ReAct + HITL)",
-            "description": "使用全局配置的本地/云端模型在沙盒中自主调用工具，每轮落盘可断点续跑（需先在模型设置中配置 Ollama 或云端端点）。",
+            "title": "自主多步助手（会自己调工具）",
+            "description": "让模型自己决定读/写文件并在完成后汇报（需先在「模型设置」里选好本地 Ollama 或云端模型）。",
             "yaml": yaml.safe_dump(
                 {
                     "name": "durable-agent-loop-demo",

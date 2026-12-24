@@ -1,16 +1,47 @@
 (() => {
+  const STATUS_LABELS = {
+    pending: "等待开始",
+    running: "运行中",
+    waiting_approval: "等你确认",
+    succeeded: "已完成",
+    failed: "失败",
+    interrupted: "上次中断",
+    rolling_back: "正在撤销",
+    rolled_back: "已自动撤销",
+  };
+
+  const KIND_LABELS = {
+    execute: "执行",
+    compensate: "撤销回滚",
+  };
+
+  const NODE_TYPE_LABELS = {
+    harness: "本机助手",
+    llm: "大模型",
+    agent: "自主助手",
+    tool: "文件/命令",
+    parallel: "并行分发",
+    router: "条件分支",
+    human_gate: "人工确认",
+  };
+
   const state = {
     runs: [],
     selectedRunId: null,
     selectedSummary: null,
     inspectedNodeId: null,
     presets: [],
+    harnesses: [],
     workspaceRoot: ".",
+    activeCreateTab: "simple",
     eventSource: null,
     listTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
+  const labelStatus = (s) => STATUS_LABELS[s] || s;
+  const labelKind = (k) => KIND_LABELS[k] || k;
+  const labelType = (t) => NODE_TYPE_LABELS[t] || t;
 
   async function api(path, options = {}) {
     const res = await fetch(path, {
@@ -39,6 +70,95 @@
       .replaceAll(">", "&gt;");
   }
 
+  function yamlQuote(str) {
+    return JSON.stringify(String(str ?? ""));
+  }
+
+  function buildSimpleWorkflowYaml() {
+    const execVal = $("simple-executor").value;
+    const prompt = $("simple-prompt").value.trim();
+    if (!prompt) throw new Error("请先写一句你想让助手做什么");
+    const ws = $("simple-workspace").value.trim() || state.workspaceRoot;
+    const needApproval = $("simple-need-approval").checked;
+    const autoRollback = $("simple-auto-rollback").checked;
+
+    const lines = [
+      `name: ${yamlQuote(prompt.slice(0, 24).replace(/\s+/g, "-"))}`,
+      "entry: main_task",
+      `rollback_on_failure: ${autoRollback ? "true" : "false"}`,
+      "sandbox:",
+      `  workspace_root: ${yamlQuote(ws)}`,
+      "  default_timeout_sec: 120",
+      "nodes:",
+      "  main_task:",
+    ];
+
+    if (execVal.startsWith("harness:")) {
+      const [, harnessId, agentName, modelName] = execVal.split(":");
+      lines.push("    type: harness");
+      lines.push(`    harness: ${harnessId}`);
+      if (agentName) lines.push(`    agent: ${agentName}`);
+      if (modelName) lines.push(`    model: ${modelName}`);
+    } else if (execVal === "model:local" || execVal === "model:cloud") {
+      const tier = execVal.split(":")[1];
+      lines.push("    type: llm");
+      lines.push(`    tier: ${tier}`);
+    } else {
+      lines.push("    type: agent");
+      lines.push("    tier: auto");
+      lines.push("    max_turns: 4");
+    }
+
+    if (needApproval) {
+      lines.push("    requires_approval: true");
+      lines.push(`    approval_summary: ${yamlQuote(`即将执行任务：${prompt.slice(0, 100)}`)}`);
+    }
+    lines.push(`    prompt: ${yamlQuote(prompt)}`);
+    return lines.join("\n") + "\n";
+  }
+
+  function populateSimpleExecutors() {
+    const sel = $("simple-executor");
+    sel.innerHTML = "";
+    const options = [];
+    for (const h of state.harnesses) {
+      if (!h.installed) continue;
+      options.push({
+        value: `harness:${h.id}::${h.default_model || ""}`,
+        label: `本机 ${h.id}${h.default_model ? `（默认模型 ${h.default_model}）` : ""}`,
+      });
+      for (const ag of h.agents || []) {
+        options.push({
+          value: `harness:${h.id}:${ag.name}:${ag.model || h.default_model || ""}`,
+          label: `本机专职助手：${ag.name}（通过 ${h.id} 运行）`,
+        });
+      }
+    }
+    options.push({ value: "model:local", label: "本地免费模型（Ollama，需先在模型设置里扫描）" });
+    options.push({ value: "model:cloud", label: "云端大模型（需先在模型设置里配置）" });
+    options.push({ value: "agent:auto", label: "自主多步助手（模型自动读/写文件）" });
+
+    for (const item of options) {
+      const opt = document.createElement("option");
+      opt.value = item.value;
+      opt.textContent = item.label;
+      sel.appendChild(opt);
+    }
+    if (!$("simple-workspace").value.trim()) {
+      $("simple-workspace").value = state.workspaceRoot;
+    }
+  }
+
+  function switchCreateTab(tabName) {
+    state.activeCreateTab = tabName;
+    for (const name of ["simple", "preset", "yaml"]) {
+      const active = name === tabName;
+      $(`tab-${name}`).classList.toggle("active", active);
+      $(`tab-${name}`).setAttribute("aria-selected", String(active));
+      $(`pane-${name}`).hidden = !active;
+    }
+  }
+
   function renderRunList() {
     const ul = $("run-list");
     ul.innerHTML = "";
@@ -46,7 +166,7 @@
       const li = document.createElement("li");
       li.className = "panel-hint";
       li.style.padding = "8px";
-      li.textContent = "暂无运行记录";
+      li.textContent = "还没有任务，点上方「发起新任务」试试";
       ul.appendChild(li);
       return;
     }
@@ -58,7 +178,7 @@
       btn.innerHTML = `
         <div class="run-item-top">
           <span class="run-item-name">${escapeHtml(run.workflow_name)}</span>
-          <span class="badge ${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>
+          <span class="badge ${escapeHtml(run.status)}">${escapeHtml(labelStatus(run.status))}</span>
         </div>
         <div class="run-item-id">${escapeHtml(run.id)}</div>
       `;
@@ -90,11 +210,10 @@
     const nodes = wf.nodes || {};
     const nodeIds = Object.keys(nodes);
     if (!nodeIds.length) {
-      stage.innerHTML = "<div class='panel-hint'>无节点定义</div>";
+      stage.innerHTML = "<div class='panel-hint'>暂无流程图节点</div>";
       return;
     }
 
-    // BFS topological layering from entry (including parallel branches)
     const levels = new Map();
     const queue = [];
     if (wf.entry && nodes[wf.entry]) {
@@ -109,19 +228,17 @@
       const nextTargets = [];
       if (spec.type === "parallel" && Array.isArray(spec.branches)) {
         for (const b of spec.branches) {
-          edges.push({ from: id, to: b, label: "branch" });
+          edges.push({ from: id, to: b });
           nextTargets.push(b);
         }
         for (const e of spec.edges || []) {
-          for (const b of spec.branches) {
-            edges.push({ from: b, to: e.to, label: e.when || "" });
-          }
-          if (!spec.branches.length) edges.push({ from: id, to: e.to, label: e.when || "" });
+          for (const b of spec.branches) edges.push({ from: b, to: e.to });
+          if (!spec.branches.length) edges.push({ from: id, to: e.to });
           nextTargets.push(e.to);
         }
       } else {
         for (const e of spec.edges || []) {
-          edges.push({ from: id, to: e.to, label: e.when || "" });
+          edges.push({ from: id, to: e.to });
           nextTargets.push(e.to);
         }
       }
@@ -144,18 +261,16 @@
       columns.get(lvl).push(id);
     }
 
-    const boxW = 156;
-    const boxH = 54;
-    const gapX = 56;
-    const gapY = 22;
-    const pad = 18;
+    const boxW = 166;
+    const boxH = 56;
+    const gapX = 54;
+    const gapY = 20;
+    const pad = 16;
     const pos = new Map();
     let maxX = 0;
     let maxY = 0;
-    const sortedLevels = [...columns.keys()].sort((a, b) => a - b);
-    sortedLevels.forEach((lvl, colIdx) => {
-      const colNodes = columns.get(lvl);
-      colNodes.forEach((id, rowIdx) => {
+    [...columns.keys()].sort((a, b) => a - b).forEach((lvl, colIdx) => {
+      columns.get(lvl).forEach((id, rowIdx) => {
         const x = pad + colIdx * (boxW + gapX);
         const y = pad + rowIdx * (boxH + gapY);
         pos.set(id, { x, y });
@@ -194,21 +309,36 @@
         const p = pos.get(id);
         const st = statusMap[id] || "pending";
         const stroke = strokeColors[st] || "var(--border)";
-        const typeLabel = nodes[id].type || "node";
+        const typeLabel = labelType(nodes[id].type || "node");
         return `
           <g class="dag-node" data-node-id="${escapeHtml(id)}" transform="translate(${p.x},${p.y})">
             <rect width="${boxW}" height="${boxH}" rx="10" fill="var(--bg-elevated)" stroke="${stroke}" stroke-width="1.8" />
-            <text x="12" y="23" fill="var(--text-primary)" font-size="12" font-weight="600">${escapeHtml(id.slice(0, 18))}</text>
-            <text x="12" y="40" fill="var(--text-secondary)" font-size="11">${escapeHtml(typeLabel)} · ${escapeHtml(st)}</text>
+            <text x="12" y="23" fill="var(--text-primary)" font-size="12" font-weight="600">${escapeHtml(id.slice(0, 19))}</text>
+            <text x="12" y="41" fill="var(--text-secondary)" font-size="11">${escapeHtml(typeLabel)} · ${escapeHtml(labelStatus(st))}</text>
           </g>
         `;
       })
       .join("");
 
-    stage.innerHTML = `<svg width="${Math.max(maxX, 420)}" height="${Math.max(maxY, 96)}" role="img" aria-label="Workflow DAG">${edgeSvg}${nodeSvg}</svg>`;
+    stage.innerHTML = `<svg width="${Math.max(maxX, 420)}" height="${Math.max(maxY, 96)}" role="img" aria-label="任务流程图">${edgeSvg}${nodeSvg}</svg>`;
     stage.querySelectorAll(".dag-node").forEach((el) => {
       el.addEventListener("click", () => inspectNode(el.dataset.nodeId));
     });
+  }
+
+  function summarizeOutput(att) {
+    if (!att) return "这一步还没有执行结果。";
+    if (att.error) return `执行出错：${att.error}`;
+    const out = att.output;
+    if (out == null) return "无输出内容。";
+    if (typeof out === "string") return out;
+    if (typeof out === "object") {
+      if (typeof out.stdout === "string" && out.stdout.trim()) return out.stdout.trim();
+      if (typeof out.content === "string" && out.content.trim()) return out.content.trim();
+      if (out.path && out.bytes != null) return `已写入文件：${out.path}（${out.bytes} 字节）`;
+      if (out.fs_restore) return `已撤销文件改动：${out.fs_restore.restored}（${out.fs_restore.action}）`;
+    }
+    return JSON.stringify(out, null, 2);
   }
 
   function inspectNode(nodeId) {
@@ -219,12 +349,10 @@
       (a) => a.node_id === nodeId || a.node_id.startsWith(`${nodeId}::turn_`)
     );
     const nodeSpec = summary.run.workflow_snapshot?.nodes?.[nodeId] || {};
-    $("inspector-title").textContent = `节点详情：${nodeId}`;
-    $("inspector-body").textContent = JSON.stringify(
-      { spec: nodeSpec, attempts: nodeAttempts },
-      null,
-      2
-    );
+    const latest = nodeAttempts[nodeAttempts.length - 1];
+    $("inspector-title").textContent = `步骤结果：${nodeId}`;
+    $("inspector-readable").textContent = summarizeOutput(latest);
+    $("inspector-body").textContent = JSON.stringify({ spec: nodeSpec, attempts: nodeAttempts }, null, 2);
     $("btn-fork-node").hidden = !summary.run.workflow_snapshot?.nodes?.[nodeId];
     $("inspector-panel").hidden = false;
   }
@@ -235,23 +363,24 @@
     $("attempt-count").textContent = `${summary.attempts.length} 条记录`;
     for (const att of summary.attempts) {
       const tr = document.createElement("tr");
-      const routeText = att.model_tier ? `${att.model_tier} (${att.model_name || ""})` : "—";
+      const routeText = att.model_tier ? `${att.model_tier.replace("harness:", "")} (${att.model_name || ""})` : "本地沙盒";
       const durText = att.duration_ms != null ? `${att.duration_ms} ms` : "—";
       const tokText = att.total_tokens != null ? `${att.total_tokens}` : "—";
       tr.innerHTML = `
         <th scope="row">${escapeHtml(att.node_id)}</th>
-        <td>${escapeHtml(att.kind)}</td>
-        <td>#${escapeHtml(att.attempt_no)}</td>
-        <td><span class="badge ${escapeHtml(att.status)}">${escapeHtml(att.status)}</span></td>
+        <td>${escapeHtml(labelKind(att.kind))}</td>
+        <td>第 ${escapeHtml(att.attempt_no)} 次</td>
+        <td><span class="badge ${escapeHtml(att.status)}">${escapeHtml(labelStatus(att.status))}</span></td>
         <td>${escapeHtml(routeText)}</td>
         <td>${escapeHtml(durText)}</td>
         <td>${escapeHtml(tokText)}</td>
-        <td><button type="button" class="btn-ghost">查看 I/O</button></td>
+        <td><button type="button" class="btn-ghost">看结果</button></td>
       `;
       tr.querySelector("button").addEventListener("click", () => {
         state.inspectedNodeId = null;
         $("btn-fork-node").hidden = true;
-        $("inspector-title").textContent = `Attempt #${att.attempt_no} · ${att.node_id} (${att.kind})`;
+        $("inspector-title").textContent = `${att.node_id} · 第 ${att.attempt_no} 次${labelKind(att.kind)}`;
+        $("inspector-readable").textContent = summarizeOutput(att);
         $("inspector-body").textContent = JSON.stringify(att, null, 2);
         $("inspector-panel").hidden = false;
       });
@@ -265,28 +394,43 @@
 
     const { run, metrics, approvals } = summary;
     const statusBadge = $("detail-status");
-    statusBadge.textContent = run.status;
+    statusBadge.textContent = labelStatus(run.status);
     statusBadge.className = `badge ${run.status}`;
     $("detail-run-id").textContent = run.id;
     $("detail-workflow-name").textContent = run.workflow_name;
 
+    // Plain-language next-action guide banner
+    const guide = $("guide-banner");
+    const pendingApproval = approvals.find((a) => a.status === "pending");
+    if (run.status === "waiting_approval" && pendingApproval) {
+      guide.textContent = `⏸ 任务已安全暂停，正在等你确认：「${pendingApproval.action_summary}」——请点右上角「去确认这一步」。`;
+      guide.hidden = false;
+    } else if (run.status === "running" && run.owner_pid == null) {
+      guide.textContent = "🔄 检测到任务曾中途停止，已自动保存断点——点右上角「从断点继续跑」，前面完成的步骤不会重跑。";
+      guide.hidden = false;
+    } else if (run.status === "rolled_back") {
+      guide.textContent = "↩️ 任务未完成，但系统已按记录自动撤销前面改动过的文件，工作区已恢复原状。";
+      guide.hidden = false;
+    } else {
+      guide.hidden = true;
+    }
+
     const errEl = $("detail-error");
     if (run.error) {
-      errEl.textContent = run.error;
+      errEl.textContent = `错误说明：${run.error}`;
       errEl.hidden = false;
     } else {
       errEl.hidden = true;
     }
 
-    $("metric-current-node").textContent = run.current_node_id || "完成";
+    $("metric-current-node").textContent = run.current_node_id || "全部完成";
     $("metric-duration").textContent = `${metrics.total_duration_ms || 0} ms`;
     $("metric-tokens").textContent = `${metrics.total_tokens || 0}`;
     const tiers = Object.entries(metrics.tier_counts || {});
     $("metric-tiers").textContent = tiers.length
-      ? tiers.map(([k, v]) => `${k}:${v}`).join(" / ")
-      : "纯沙盒工具";
+      ? tiers.map(([k, v]) => `${k.replace("harness:", "")}×${v}`).join(" / ")
+      : "本地安全沙盒";
 
-    const pendingApproval = approvals.find((a) => a.status === "pending");
     $("btn-open-approval").hidden = !(run.status === "waiting_approval" && pendingApproval);
     $("btn-resume").hidden = !["running", "pending", "rolling_back"].includes(run.status);
 
@@ -314,18 +458,16 @@
       try {
         state.selectedSummary = JSON.parse(ev.data);
         renderDetail(state.selectedSummary);
-        refreshRunListOnly();
+        refreshRunListOnly().catch(() => {});
       } catch {
-        // ignore malformed chunk
+        // ignore
       }
     });
     es.addEventListener("done", () => {
       closeEventStream();
-      refreshRunListOnly();
+      refreshRunListOnly().catch(() => {});
     });
-    es.onerror = () => {
-      closeEventStream();
-    };
+    es.onerror = () => closeEventStream();
   }
 
   async function refreshRunListOnly() {
@@ -349,7 +491,7 @@
       state.selectedSummary = await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}`);
       renderDetail(state.selectedSummary);
     } catch {
-      // Run may have been removed
+      // ignore
     }
   }
 
@@ -362,7 +504,6 @@
     subscribeRunStream(runId);
   }
 
-  // Fallback light-dismiss when closedby="any" is unsupported (Safari/WebKit)
   function installDialogClosedByFallback() {
     if ("closedBy" in HTMLDialogElement.prototype) return;
     const outside = (e, dialog) => {
@@ -378,19 +519,56 @@
     }
   }
 
+  function applyPreset(presetId) {
+    const found = state.presets.find((p) => p.id === presetId);
+    if (!found) return;
+    $("preset-select").value = found.id;
+    $("preset-desc").textContent = found.description;
+    $("workflow-yaml").value = found.yaml;
+  }
+
+  async function startPresetDirectly(presetId) {
+    const found = state.presets.find((p) => p.id === presetId);
+    if (!found) return;
+    try {
+      const resp = await api("/api/runs", {
+        method: "POST",
+        body: JSON.stringify({ workflow_yaml: found.yaml }),
+      });
+      showToast(`已启动演示：${found.title}`);
+      await selectRun(resp.run_id);
+      await refreshRunListOnly();
+    } catch (err) {
+      showToast(`启动失败：${err.message}`);
+    }
+  }
+
   function setupDialogs() {
     installDialogClosedByFallback();
 
     const newRunDialog = $("new-run-dialog");
-    const openNewRun = () => {
-      if (state.presets.length && !$("workflow-yaml").value.trim()) {
-        applyPreset(state.presets[0].id);
+    $("tab-simple").addEventListener("click", () => switchCreateTab("simple"));
+    $("tab-preset").addEventListener("click", () => switchCreateTab("preset"));
+    $("tab-yaml").addEventListener("click", () => {
+      // If user already typed in simple mode, preview generated YAML automatically
+      if ($("simple-prompt").value.trim()) {
+        try {
+          $("workflow-yaml").value = buildSimpleWorkflowYaml();
+        } catch {
+          // keep existing YAML
+        }
       }
+      switchCreateTab("yaml");
+    });
+
+    const openNewRun = () => {
+      populateSimpleExecutors();
+      switchCreateTab("simple");
       newRunDialog.showModal();
     };
     $("btn-new-run").addEventListener("click", openNewRun);
     $("btn-empty-new").addEventListener("click", openNewRun);
-
+    $("btn-empty-hitl").addEventListener("click", () => startPresetDirectly("hitl_gate"));
     $("preset-select").addEventListener("change", (e) => applyPreset(e.target.value));
 
     newRunDialog.addEventListener("close", async () => {
@@ -398,24 +576,33 @@
       newRunDialog.returnValue = "";
       if (choice !== "start") return;
       try {
-        const ctx = JSON.parse($("initial-context").value || "{}");
+        let yamlText = "";
+        let ctx = {};
+        let customId = null;
+        if (state.activeCreateTab === "simple") {
+          yamlText = buildSimpleWorkflowYaml();
+        } else if (state.activeCreateTab === "preset") {
+          const found = state.presets.find((p) => p.id === $("preset-select").value);
+          yamlText = found ? found.yaml : $("workflow-yaml").value;
+        } else {
+          yamlText = $("workflow-yaml").value;
+          ctx = JSON.parse($("initial-context").value || "{}");
+          customId = $("custom-run-id").value.trim() || null;
+        }
         const resp = await api("/api/runs", {
           method: "POST",
-          body: JSON.stringify({
-            workflow_yaml: $("workflow-yaml").value,
-            run_id: $("custom-run-id").value.trim() || null,
-            context: ctx,
-          }),
+          body: JSON.stringify({ workflow_yaml: yamlText, run_id: customId, context: ctx }),
         });
         $("custom-run-id").value = "";
-        showToast(`已启动运行：${resp.run_id}`);
+        showToast(`任务已启动：${resp.run_id}`);
         await selectRun(resp.run_id);
-        await refreshRuns();
+        await refreshRunListOnly();
       } catch (err) {
         showToast(`启动失败：${err.message}`);
       }
     });
 
+    // HITL Approval modal
     const approvalDialog = $("approval-dialog");
     $("btn-open-approval").addEventListener("click", () => {
       const pending = state.selectedSummary?.approvals?.find((a) => a.status === "pending");
@@ -439,15 +626,15 @@
             resume: true,
           }),
         });
-        showToast(choice === "approve" ? "已批准并继续执行" : "已拒绝，正在触发 Saga 回滚");
+        showToast(choice === "approve" ? "已同意，任务继续执行中…" : "已拒绝，正在自动撤销前面的改动…");
         subscribeRunStream(state.selectedRunId);
-        setTimeout(refreshRunListOnly, 250);
+        setTimeout(() => refreshRunListOnly().catch(() => {}), 250);
       } catch (err) {
-        showToast(`审批操作失败：${err.message}`);
+        showToast(`操作失败：${err.message}`);
       }
     });
 
-    // Checkpoint Fork modal
+    // Fork modal
     const forkDialog = $("fork-dialog");
     $("btn-fork-node").addEventListener("click", () => {
       const nodeId = state.inspectedNodeId;
@@ -456,7 +643,7 @@
       const spec = summary.run.workflow_snapshot?.nodes?.[nodeId] || {};
       $("fork-source-run").textContent = summary.run.id;
       $("fork-node-id").textContent = nodeId;
-      const hasPrompt = spec.type === "llm" || spec.type === "agent";
+      const hasPrompt = spec.type === "llm" || spec.type === "agent" || spec.type === "harness";
       const hasArgs = spec.type === "tool";
       $("fork-prompt-wrap").hidden = !hasPrompt;
       $("fork-args-wrap").hidden = !hasArgs;
@@ -488,7 +675,7 @@
             resume: true,
           }),
         });
-        showToast(`已从 ${nodeId} 分叉出新运行：${resp.run_id}`);
+        showToast(`已从「${nodeId}」分叉出新任务：${resp.run_id}`);
         await selectRun(resp.run_id);
         await refreshRunListOnly();
       } catch (err) {
@@ -512,7 +699,7 @@
         $("ollama-scan-status").textContent = "";
         providersDialog.showModal();
       } catch (err) {
-        showToast(`读取模型配置失败：${err.message}`);
+        showToast(`读取模型设置失败：${err.message}`);
       }
     });
 
@@ -531,9 +718,9 @@
         }
         if (res.models?.length) {
           if (!$("local-model").value.trim()) $("local-model").value = res.models[0];
-          $("ollama-scan-status").textContent = `已发现 ${res.models.length} 个本机模型：${res.models.join(", ")}`;
+          $("ollama-scan-status").textContent = `找到 ${res.models.length} 个本地模型：${res.models.join(", ")}`;
         } else {
-          $("ollama-scan-status").textContent = "未检测到运行中的本机 Ollama（可先运行 ollama serve）";
+          $("ollama-scan-status").textContent = "未检测到运行中的 Ollama（如需使用本地模型，先打开 Ollama 再点扫描）";
         }
       } catch (err) {
         $("ollama-scan-status").textContent = `扫描失败：${err.message}`;
@@ -560,35 +747,37 @@
           };
         }
         await api("/api/providers", { method: "PUT", body: JSON.stringify({ models }) });
-        showToast("已保存全局模型配置");
+        showToast("模型设置已保存");
       } catch (err) {
-        showToast(`保存配置失败：${err.message}`);
+        showToast(`保存失败：${err.message}`);
       }
     });
 
     // Local Harnesses & Agents discovery modal
     const harnessesDialog = $("harnesses-dialog");
     async function loadHarnessesIntoDialog() {
-      $("harnesses-summary").textContent = "正在扫描本机 Harness 与 Agent…";
+      $("harnesses-summary").textContent = "正在扫描本机已安装的 AI 助手…";
       const data = await api("/api/harnesses");
+      state.harnesses = data.harnesses || [];
+      populateSimpleExecutors();
       const s = data.summary || {};
       $("harnesses-summary").textContent =
-        `已发现 ${s.installed_harnesses || 0} 个已安装 Harness、${s.total_agents || 0} 个自定义 Agent、${s.total_skills || 0} 个 Skills（仅读取元数据，不读取任何密钥文件）`;
-      $("btn-harnesses").textContent = `本机 Harness (${s.installed_harnesses || 0})`;
+        `共找到 ${s.installed_harnesses || 0} 个可用工具、${s.total_agents || 0} 个专职助手、${s.total_skills || 0} 个技能（仅读取说明，绝不读取密钥）`;
+      $("btn-harnesses").textContent = `本机助手 (${s.installed_harnesses || 0})`;
 
       const container = $("harnesses-container");
       container.innerHTML = "";
-      const sorted = [...(data.harnesses || [])].sort(
+      const sorted = [...state.harnesses].sort(
         (a, b) => Number(b.installed) - Number(a.installed) || (b.agents?.length || 0) - (a.agents?.length || 0)
       );
       for (const h of sorted) {
         const card = document.createElement("article");
         card.className = "harness-card";
         const badgeClass = h.installed ? "succeeded" : "";
-        const badgeText = h.installed ? "已安装" : "未安装";
+        const badgeText = h.installed ? "可用" : "未安装";
         const metaParts = [];
         if (h.binary_path) metaParts.push(h.binary_path);
-        if (h.default_model) metaParts.push(`model=${h.default_model}`);
+        if (h.default_model) metaParts.push(`默认模型：${h.default_model}`);
 
         card.innerHTML = `
           <div class="harness-card-head">
@@ -596,14 +785,14 @@
               <strong>${escapeHtml(h.id)}</strong>
               <span class="badge ${badgeClass}">${badgeText}</span>
             </div>
-            ${h.installed ? `<button type="button" class="btn btn-secondary btn-sm btn-use-harness">编排此 Harness</button>` : ""}
+            ${h.installed ? `<button type="button" class="btn btn-secondary btn-sm btn-use-harness">叫它干活</button>` : ""}
           </div>
           ${metaParts.length ? `<div class="harness-meta" title="${escapeHtml(metaParts.join(" · "))}">${escapeHtml(metaParts.join(" · "))}</div>` : ""}
         `;
 
         if (h.installed) {
           card.querySelector(".btn-use-harness").addEventListener("click", () => {
-            openHarnessWorkflowTemplate(h.id, null, h.default_model);
+            openSimpleWithExecutor(`harness:${h.id}::${h.default_model || ""}`);
           });
         }
 
@@ -616,11 +805,11 @@
                 <div class="harness-agent-name">${escapeHtml(ag.name)}</div>
                 <div class="harness-agent-desc" title="${escapeHtml(ag.description || ag.path)}">${escapeHtml(ag.description || ag.path)}</div>
               </div>
-              ${h.installed ? `<button type="button" class="btn btn-primary btn-sm">编排此 Agent</button>` : ""}
+              ${h.installed ? `<button type="button" class="btn btn-primary btn-sm">派给它</button>` : ""}
             `;
             if (h.installed) {
               row.querySelector("button").addEventListener("click", () => {
-                openHarnessWorkflowTemplate(h.id, ag.name, ag.model || h.default_model);
+                openSimpleWithExecutor(`harness:${h.id}:${ag.name}:${ag.model || h.default_model || ""}`);
               });
             }
             card.appendChild(row);
@@ -631,7 +820,7 @@
           const details = document.createElement("details");
           details.className = "harness-skills-details";
           details.innerHTML = `
-            <summary>已发现 ${h.skills.length} 个 Skills</summary>
+            <summary>自带 ${h.skills.length} 个技能</summary>
             <div class="harness-skill-tags">${h.skills.map((sk) => `<span class="badge">${escapeHtml(sk.name)}</span>`).join("")}</div>
           `;
           card.appendChild(details);
@@ -640,26 +829,13 @@
       }
     }
 
-    function openHarnessWorkflowTemplate(harnessId, agentName, modelName) {
+    function openSimpleWithExecutor(executorValue) {
       harnessesDialog.close();
-      const lines = [
-        `name: harness-${harnessId}${agentName ? `-${agentName}` : ""}`,
-        "entry: run_harness",
-        "rollback_on_failure: true",
-        "sandbox:",
-        `  workspace_root: ${JSON.stringify(state.workspaceRoot)}`,
-        "  default_timeout_sec: 120",
-        "nodes:",
-        "  run_harness:",
-        "    type: harness",
-        `    harness: ${harnessId}`,
-      ];
-      if (agentName) lines.push(`    agent: ${agentName}`);
-      if (modelName) lines.push(`    model: ${modelName}`);
-      lines.push('    prompt: "Summarize the files in the current workspace in 3 concise bullet points."');
-      $("workflow-yaml").value = lines.join("\n") + "\n";
-      $("preset-desc").textContent = `已基于本机 ${harnessId}${agentName ? ` / ${agentName}` : ""} 生成可持久化编排的工作流模板。`;
+      populateSimpleExecutors();
+      $("simple-executor").value = executorValue;
+      switchCreateTab("simple");
       newRunDialog.showModal();
+      $("simple-prompt").focus();
     }
 
     $("btn-harnesses").addEventListener("click", async () => {
@@ -680,29 +856,21 @@
     });
   }
 
-  function applyPreset(presetId) {
-    const found = state.presets.find((p) => p.id === presetId);
-    if (!found) return;
-    $("preset-select").value = found.id;
-    $("preset-desc").textContent = found.description;
-    $("workflow-yaml").value = found.yaml;
-  }
-
   async function triggerSigkillDemo() {
     try {
-      showToast("正在启动真实子进程并注入 SIGKILL…");
+      showToast("正在模拟任务中途崩溃，请稍候 1 秒…");
       const resp = await api("/api/demo/sigkill", { method: "POST" });
-      showToast(resp.message);
+      showToast("模拟崩溃完成！现在点右上角「从断点继续跑」，看看前面步骤是否被跳过。");
       await selectRun(resp.run_id);
-      await refreshRuns();
+      await refreshRunListOnly();
     } catch (err) {
-      showToast(`SIGKILL 演示失败：${err.message}`);
+      showToast(`演示失败：${err.message}`);
     }
   }
 
   async function boot() {
     setupDialogs();
-    $("btn-refresh").addEventListener("click", refreshRuns);
+    $("btn-refresh").addEventListener("click", () => refreshRuns().catch(() => {}));
     $("btn-close-inspector").addEventListener("click", () => { $("inspector-panel").hidden = true; });
     $("btn-sigkill-demo").addEventListener("click", triggerSigkillDemo);
     $("btn-empty-sigkill").addEventListener("click", triggerSigkillDemo);
@@ -710,25 +878,26 @@
       if (!state.selectedRunId) return;
       try {
         await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/resume`, { method: "POST" });
-        showToast(`已触发断点续跑：${state.selectedRunId}`);
+        showToast("已从断点继续执行…");
         subscribeRunStream(state.selectedRunId);
-        setTimeout(refreshRunListOnly, 250);
+        setTimeout(() => refreshRunListOnly().catch(() => {}), 250);
       } catch (err) {
-        showToast(`续跑失败：${err.message}`);
+        showToast(`继续执行失败：${err.message}`);
       }
     });
 
     const [health, presetsData, harnessesData] = await Promise.all([
       api("/api/health"),
       api("/api/presets"),
-      api("/api/harnesses").catch(() => ({ summary: {} })),
+      api("/api/harnesses").catch(() => ({ harnesses: [], summary: {} })),
     ]);
     state.workspaceRoot = health.workspace_root || ".";
-    $("version-label").textContent = `v${health.version} · Durable Runtime`;
+    state.harnesses = harnessesData.harnesses || [];
+    $("version-label").textContent = `v${health.version} · 多 Agent 调度台`;
     $("db-path").textContent = health.db_path;
     $("db-path").title = health.db_path;
     if (harnessesData.summary?.installed_harnesses != null) {
-      $("btn-harnesses").textContent = `本机 Harness (${harnessesData.summary.installed_harnesses})`;
+      $("btn-harnesses").textContent = `本机助手 (${harnessesData.summary.installed_harnesses})`;
     }
 
     state.presets = presetsData.presets || [];
@@ -741,6 +910,7 @@
       sel.appendChild(opt);
     }
     if (state.presets.length) applyPreset(state.presets[0].id);
+    populateSimpleExecutors();
 
     await refreshRuns();
     state.listTimer = setInterval(() => {
