@@ -459,6 +459,29 @@ html, body {
   padding: 2px 6px;
 }
 
+.btn-sm { padding: 5px 10px; font-size: 12px; }
+.inspector-actions { display: flex; align-items: center; gap: 8px; }
+.sse-badge {
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  color: var(--ok);
+}
+
+.provider-section {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.provider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+}
+
 /* Native <dialog> styling (Modern Web Guidance) */
 dialog {
   border: 1px solid var(--border);

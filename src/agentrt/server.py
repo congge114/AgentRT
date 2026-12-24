@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import signal
 import subprocess
@@ -14,13 +16,20 @@ from typing import Any
 
 import yaml
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
 from .engine import DurableEngine
-from .schema import WorkflowSpec
+from .providers import (
+    default_config_path,
+    discover_ollama_models,
+    load_provider_config,
+    merge_default_models,
+    save_provider_config,
+)
+from .schema import ModelEndpointSpec, WorkflowSpec
 from .store import RunLockedError, SQLiteStore
 
 
@@ -164,6 +173,35 @@ def _build_presets(workspace_root: Path) -> list[dict[str, str]]:
                 allow_unicode=True,
             ),
         },
+        {
+            "id": "agent_loop",
+            "title": "受控自主 Agent 循环 (ReAct + HITL)",
+            "description": "使用全局配置的本地/云端模型在沙盒中自主调用工具，每轮落盘可断点续跑（需先在模型设置中配置 Ollama 或云端端点）。",
+            "yaml": yaml.safe_dump(
+                {
+                    "name": "durable-agent-loop-demo",
+                    "entry": "coder_agent",
+                    "rollback_on_failure": True,
+                    "sandbox": {
+                        "workspace_root": ws,
+                        "allowed_commands": ["python3"],
+                        "default_timeout_sec": 15,
+                    },
+                    "nodes": {
+                        "coder_agent": {
+                            "type": "agent",
+                            "tier": "auto",
+                            "max_turns": 4,
+                            "allowed_tools": ["fs_read", "fs_write", "fs_delete"],
+                            "high_risk_tools": ["fs_delete"],
+                            "prompt": "Write a file agent/hello.txt with content 'Hello from AgentRT', then return final answer.",
+                        },
+                    },
+                },
+                sort_keys=False,
+                allow_unicode=True,
+            ),
+        },
     ]
 
 
@@ -176,6 +214,35 @@ class StartRunRequest(BaseModel):
 class DecisionRequest(BaseModel):
     comment: str | None = None
     resume: bool = True
+
+
+class ForkRunRequest(BaseModel):
+    from_node_id: str
+    new_run_id: str | None = None
+    node_overrides: dict[str, dict[str, Any]] | None = None
+    context_overrides: dict[str, Any] | None = None
+    resume: bool = True
+
+
+class ProviderConfigRequest(BaseModel):
+    models: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+def _notify_macos_hitl(run_id: str, summary: str) -> None:
+    """Fire a non-blocking native macOS notification when a run pauses for HITL approval."""
+    if sys.platform != "darwin" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    title = "AgentRT 需要人工审批"
+    body = f"{run_id}: {summary[:110]}".replace('"', '\\"')
+    script = f'display notification "{body}" with title "{title}"'
+    try:
+        subprocess.Popen(
+            ["osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
 
 
 def _spawn_background(target, *args: Any) -> None:
@@ -241,13 +308,79 @@ def create_app(db_path: str | Path) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
         return summary
 
+    def _run_in_background(run_id: str) -> None:
+        def _worker() -> None:
+            try:
+                res = engine.resume(run_id)
+                if res.status == "waiting_approval" and res.pending_approval:
+                    _notify_macos_hitl(run_id, res.pending_approval["action_summary"])
+            except (RunLockedError, Exception):
+                pass
+
+        _spawn_background(_worker)
+
+    @app.get("/api/providers")
+    def get_providers() -> dict[str, Any]:
+        cfg = load_provider_config()
+        return {"config_path": str(default_config_path()), "models": cfg.get("models", {})}
+
+    @app.put("/api/providers")
+    def update_providers(req: ProviderConfigRequest) -> dict[str, Any]:
+        cleaned: dict[str, Any] = {}
+        for tier in ("local", "cloud"):
+            raw = req.models.get(tier)
+            if raw and raw.get("base_url") and raw.get("model"):
+                spec = ModelEndpointSpec.model_validate(raw)
+                cleaned[tier] = spec.model_dump(mode="json", exclude_none=True)
+        path = save_provider_config({"models": cleaned})
+        return {"config_path": str(path), "models": cleaned}
+
+    @app.get("/api/providers/ollama")
+    def scan_ollama(base_url: str = "http://127.0.0.1:11434") -> dict[str, Any]:
+        models = discover_ollama_models(base_url=base_url)
+        return {"base_url": base_url, "models": models, "online": len(models) > 0}
+
+    @app.get("/api/runs/{run_id}/events")
+    async def stream_run_events(run_id: str, once: bool = False) -> StreamingResponse:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+
+        async def _event_gen():
+            last_sig = None
+            terminal = {"succeeded", "failed", "rolled_back"}
+            while True:
+                summary = store.get_run_summary(run_id)
+                if summary is None:
+                    break
+                run_row = summary["run"]
+                sig = (
+                    run_row["status"],
+                    run_row["updated_at"],
+                    len(summary["attempts"]),
+                    len(summary["approvals"]),
+                )
+                if sig != last_sig:
+                    last_sig = sig
+                    payload = json.dumps(summary, ensure_ascii=False)
+                    yield f"event: snapshot\ndata: {payload}\n\n"
+                if once or run_row["status"] in terminal:
+                    yield f"event: done\ndata: {json.dumps({'status': run_row['status']})}\n\n"
+                    break
+                await asyncio.sleep(0.3)
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     @app.post("/api/runs")
     def start_run(req: StartRunRequest) -> dict[str, Any]:
         try:
             raw = yaml.safe_load(req.workflow_yaml)
             if not isinstance(raw, dict):
                 raise ValueError("Workflow YAML must be a mapping")
-            wf = WorkflowSpec.model_validate(raw)
+            wf = merge_default_models(WorkflowSpec.model_validate(raw))
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid workflow YAML: {exc}") from exc
 
@@ -259,14 +392,28 @@ def create_app(db_path: str | Path) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        def _worker() -> None:
-            try:
-                engine.resume(run_id)
-            except Exception:
-                pass
-
-        _spawn_background(_worker)
+        _run_in_background(run_id)
         return {"run_id": run_id, "status": "running"}
+
+    @app.post("/api/runs/{run_id}/fork")
+    def fork_run_api(run_id: str, req: ForkRunRequest) -> dict[str, Any]:
+        try:
+            res = engine.fork(
+                run_id,
+                req.from_node_id,
+                new_run_id=req.new_run_id,
+                node_overrides=req.node_overrides,
+                context_overrides=req.context_overrides,
+                auto_resume=False,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if req.resume:
+            _run_in_background(res.run_id)
+        return {"run_id": res.run_id, "status": "running" if req.resume else res.status}
 
     @app.post("/api/runs/{run_id}/resume")
     def resume_run(run_id: str) -> dict[str, Any]:
@@ -278,15 +425,7 @@ def create_app(db_path: str | Path) -> FastAPI:
         if demo_flag.exists():
             demo_flag.unlink(missing_ok=True)
 
-        def _worker() -> None:
-            try:
-                engine.resume(run_id)
-            except RunLockedError:
-                pass
-            except Exception:
-                pass
-
-        _spawn_background(_worker)
+        _run_in_background(run_id)
         return {"run_id": run_id, "status": "resuming"}
 
     @app.post("/api/runs/{run_id}/approve")
@@ -296,7 +435,7 @@ def create_app(db_path: str | Path) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         if req.resume:
-            _spawn_background(engine.resume, run_id)
+            _run_in_background(run_id)
         return {"run_id": run_id, "approval": approval, "resumed": req.resume}
 
     @app.post("/api/runs/{run_id}/reject")
@@ -306,7 +445,7 @@ def create_app(db_path: str | Path) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         if req.resume:
-            _spawn_background(engine.resume, run_id)
+            _run_in_background(run_id)
         return {"run_id": run_id, "approval": approval, "resumed": req.resume}
 
     @app.post("/api/demo/sigkill")

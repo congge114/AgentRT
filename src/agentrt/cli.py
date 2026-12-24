@@ -58,6 +58,32 @@ def run(workflow_path: str, db_path: str, run_id: str | None, context_json: str)
 
 
 @main.command()
+@click.argument("source_run_id")
+@click.option("--from-node", "from_node_id", required=True)
+@click.option("--db", "db_path", default=DEFAULT_DB, show_default=True)
+@click.option("--new-run-id")
+@click.option("--set-prompt")
+@click.option("--resume/--no-resume", "do_resume", default=True)
+def fork(
+    source_run_id: str, from_node_id: str, db_path: str, new_run_id: str | None,
+    set_prompt: str | None, do_resume: bool,
+) -> None:
+    """Fork a run at a checkpoint and optionally resume the new run."""
+    engine = DurableEngine(SQLiteStore(db_path))
+    overrides = {from_node_id: {"prompt": set_prompt}} if set_prompt is not None else None
+    try:
+        result = engine.fork(
+            source_run_id, from_node_id, new_run_id=new_run_id,
+            node_overrides=overrides, auto_resume=do_resume,
+        )
+    except (KeyError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    _print_result(result, db_path)
+    if do_resume:
+        sys.exit(_exit_code_for(result))
+
+
+@main.command()
 @click.argument("run_id")
 @click.option("--db", "db_path", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
 def resume(run_id: str, db_path: str) -> None:

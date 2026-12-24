@@ -23,6 +23,9 @@
         <button type="button" class="btn btn-secondary" id="btn-sigkill-demo" title="启动真实子进程并发送 SIGKILL 演示断点续跑">
           模拟 SIGKILL 强杀
         </button>
+        <button type="button" class="btn btn-secondary" id="btn-providers" title="配置全局本地 Ollama 与云端模型端点">
+          模型设置 / Ollama
+        </button>
       </div>
 
       <div class="sidebar-section-head">
@@ -55,6 +58,7 @@
           <div class="detail-title-group">
             <div class="detail-eyebrow">
               <span class="badge" id="detail-status">running</span>
+              <span class="badge sse-badge" id="sse-badge" hidden>SSE LIVE</span>
               <code id="detail-run-id"></code>
             </div>
             <h2 id="detail-workflow-name"></h2>
@@ -98,7 +102,10 @@
         <section class="panel" id="inspector-panel" hidden>
           <div class="panel-header">
             <h3 id="inspector-title">节点检查器</h3>
-            <button type="button" class="btn-ghost" id="btn-close-inspector">收起</button>
+            <div class="inspector-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-fork-node" hidden>从此节点分叉重跑 (Fork)</button>
+              <button type="button" class="btn-ghost" id="btn-close-inspector">收起</button>
+            </div>
           </div>
           <pre class="code-block" id="inspector-body"></pre>
         </section>
@@ -175,6 +182,77 @@
         <button type="submit" value="cancel" class="btn btn-secondary" autofocus>稍后决定</button>
         <button type="submit" value="reject" class="btn btn-danger">拒绝并触发回滚</button>
         <button type="submit" value="approve" class="btn btn-primary">批准并继续执行</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Native Modal: Checkpoint Fork & Replay -->
+  <dialog id="fork-dialog" closedby="any" aria-labelledby="fork-title">
+    <form method="dialog" class="dialog-body">
+      <h1 id="fork-title">检查点时间旅行（分叉重跑）</h1>
+      <p class="approval-meta">源运行：<code id="fork-source-run"></code> · 分叉起点：<code id="fork-node-id"></code></p>
+      <p class="field-hint">分叉会复用该节点之前全部已成功的检查点与上下文，不重跑前序步骤。</p>
+      <div class="field" id="fork-prompt-wrap" hidden>
+        <label for="fork-prompt">修改节点 Prompt（可选）</label>
+        <textarea id="fork-prompt" rows="5"></textarea>
+      </div>
+      <div class="field" id="fork-args-wrap" hidden>
+        <label for="fork-args">修改节点 Args JSON（可选）</label>
+        <textarea id="fork-args" rows="6" spellcheck="false"></textarea>
+      </div>
+      <footer class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary">取消</button>
+        <button type="submit" value="fork" class="btn btn-primary" autofocus>分叉并立即执行</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Native Modal: Global Model Providers & Ollama Discovery -->
+  <dialog id="providers-dialog" closedby="any" aria-labelledby="providers-title">
+    <form method="dialog" class="dialog-body">
+      <h1 id="providers-title">全局模型配置与 Ollama 探测</h1>
+      <p class="field-hint">保存至 <code id="providers-config-path">~/.agentrt/providers.yaml</code>，所有工作流写 <code>tier: local/cloud</code> 即可自动复用。</p>
+
+      <div class="provider-section">
+        <div class="provider-head">
+          <strong>本地模型（Local / Ollama）</strong>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-scan-ollama">扫描本机 Ollama</button>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="local-base-url">Base URL</label>
+            <input id="local-base-url" type="text" placeholder="http://127.0.0.1:11434/v1">
+          </div>
+          <div class="field">
+            <label for="local-model">模型名</label>
+            <input id="local-model" type="text" list="ollama-models-list" placeholder="如 qwen2.5:7b">
+            <datalist id="ollama-models-list"></datalist>
+          </div>
+        </div>
+        <p class="field-hint" id="ollama-scan-status"></p>
+      </div>
+
+      <div class="provider-section">
+        <div class="provider-head"><strong>云端模型（Cloud / OpenAI 兼容）</strong></div>
+        <div class="field-row">
+          <div class="field">
+            <label for="cloud-base-url">Base URL</label>
+            <input id="cloud-base-url" type="text" placeholder="https://api.openai.com/v1">
+          </div>
+          <div class="field">
+            <label for="cloud-model">模型名</label>
+            <input id="cloud-model" type="text" placeholder="如 gpt-4o-mini">
+          </div>
+        </div>
+        <div class="field">
+          <label for="cloud-key-env">API Key 环境变量名（不会明文落盘 Key）</label>
+          <input id="cloud-key-env" type="text" placeholder="OPENAI_API_KEY">
+        </div>
+      </div>
+
+      <footer class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary">取消</button>
+        <button type="submit" value="save" class="btn btn-primary" autofocus>保存全局配置</button>
       </footer>
     </form>
   </dialog>

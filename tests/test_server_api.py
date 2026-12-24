@@ -63,3 +63,53 @@ def test_desktop_api_presets_hitl_and_sigkill_demo(tmp_path: Path) -> None:
     recovered = _wait_status(client, sigkill_run_id, {"succeeded"})
     step2_statuses = [a["status"] for a in recovered["attempts"] if a["node_id"] == "step_2"]
     assert step2_statuses == ["interrupted", "succeeded"]
+
+    # 4. SSE event stream delivers live snapshot
+    sse = client.get(f"/api/runs/{sigkill_run_id}/events?once=true")
+    assert sse.status_code == 200
+    assert "event: snapshot" in sse.text and sigkill_run_id in sse.text
+
+    # 5. Checkpoint fork from step_3_finish with overridden content
+    forked = client.post(
+        f"/api/runs/{sigkill_run_id}/fork",
+        json={
+            "from_node_id": "step_3_finish",
+            "node_overrides": {
+                "step_3_finish": {
+                    "args": {"path": "forked.txt", "content": "FORKED:{{ steps.step_1.token }}"}
+                }
+            },
+            "resume": True,
+        },
+    )
+    assert forked.status_code == 200, forked.text
+    fork_id = forked.json()["run_id"]
+    fork_done = _wait_status(client, fork_id, {"succeeded"})
+    assert fork_done["run"]["context"]["_forked_from"]["run_id"] == sigkill_run_id
+    assert fork_done["run"]["context"]["steps"]["step_3_finish"]["path"] == "forked.txt"
+
+
+def test_desktop_api_providers_and_ollama_scan(tmp_path: Path, monkeypatch) -> None:
+    cfg_path = tmp_path / "providers.yaml"
+    monkeypatch.setenv("AGENTRT_CONFIG", str(cfg_path))
+    app = create_app(tmp_path / "desktop_prov.db")
+    client = TestClient(app)
+
+    saved = client.put(
+        "/api/providers",
+        json={
+            "models": {
+                "local": {"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b"},
+                "cloud": {"base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini", "api_key_env": "OPENAI_API_KEY"},
+            }
+        },
+    )
+    assert saved.status_code == 200
+    loaded = client.get("/api/providers").json()
+    assert loaded["models"]["local"]["model"] == "qwen2.5:7b"
+    assert loaded["models"]["cloud"]["api_key_env"] == "OPENAI_API_KEY"
+
+    # Unreachable Ollama port returns clean empty list rather than 500
+    scan = client.get("/api/providers/ollama?base_url=http://127.0.0.1:1")
+    assert scan.status_code == 200
+    assert scan.json()["models"] == []

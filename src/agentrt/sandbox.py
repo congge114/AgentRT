@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -14,6 +16,20 @@ from pathlib import Path
 from typing import Any
 
 from .schema import OutputValidationError, SandboxSpec, validate_output_schema
+
+_SECRET = re.compile(
+    r"sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{12,}|AKIA[0-9A-Z]{16}"
+)
+
+
+def redact_secrets(value: Any) -> Any:
+    if isinstance(value, str):
+        return _SECRET.sub("[REDACTED]", value)
+    if isinstance(value, dict):
+        return {redact_secrets(k): redact_secrets(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_secrets(item) for item in value]
+    return value
 
 
 class SandboxViolationError(PermissionError):
@@ -183,6 +199,17 @@ class ToolSandbox:
                 if k in self.spec.allowed_env:
                     safe_env[str(k)] = str(v)
 
+        if (self.spec.os_isolation == "macos_seatbelt" and sys.platform == "darwin"
+                and shutil.which("sandbox-exec")):
+            root = json.dumps(str(self.workspace_root), ensure_ascii=False)
+            profile = (
+                "(version 1)\n(allow default)\n(deny file-write*)\n"
+                f'(allow file-write* (subpath {root}) (subpath "/private/tmp") (subpath "/tmp"))'
+            )
+            if not self.spec.allow_network:
+                profile += "\n(deny network*)"
+            cmd = ["sandbox-exec", "-p", profile, *cmd]
+
         proc = subprocess.Popen(
             cmd,
             cwd=str(safe_cwd),
@@ -200,12 +227,28 @@ class ToolSandbox:
                 f"Command {cmd} timed out after {effective_timeout}s"
             ) from exc
 
+        parse_json = bool(args.get("parse_json", False))
+        limit = self.spec.max_output_bytes
+        log_path = None
+        if not parse_json and (len(stdout.encode()) > limit or len(stderr.encode()) > limit):
+            log_path = self.snapshot_dir / "logs" / f"{uuid.uuid4().hex}.log"
+            _atomic_write_text(log_path, stdout + stderr)
+
+            def truncate(stream: str) -> str:
+                marker = "\n...[truncated]"
+                data = stream.encode()
+                if len(data) <= limit:
+                    return stream
+                return data[:limit - len(marker)].decode(errors="ignore") + marker
+
+            stdout, stderr = truncate(stdout), truncate(stderr)
+
         if proc.returncode != 0:
+            log_hint = f" (full log: {log_path})" if log_path else ""
             raise RuntimeError(
-                f"Command {cmd} exited with code {proc.returncode}: {stderr.strip() or stdout.strip()}"
+                f"Command {cmd} exited with code {proc.returncode}: {stderr.strip() or stdout.strip()}{log_hint}"
             )
 
-        parse_json = bool(args.get("parse_json", False))
         parsed_json: Any = None
         if parse_json:
             try:
@@ -220,6 +263,8 @@ class ToolSandbox:
             "stdout": stdout,
             "stderr": stderr,
         }
+        if log_path:
+            output.update(truncated=True, full_log_path=str(log_path))
         if parse_json:
             output["json"] = parsed_json
             # Allow JSON schema validation directly on parsed JSON when parse_json is True

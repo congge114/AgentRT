@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -10,8 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .providers import merge_default_models
 from .router import RouteDecision, call_openai_compatible, select_route
-from .sandbox import ToolSandbox, restore_fs_snapshot
+from .sandbox import ToolSandbox, redact_secrets, restore_fs_snapshot
 from .schema import (
     NodeSpec,
     WorkflowSpec,
@@ -65,6 +68,7 @@ class DurableEngine:
         initial_context: dict[str, Any] | None = None,
     ) -> RunResult:
         rid = run_id or f"run_{uuid.uuid4().hex[:12]}"
+        workflow = merge_default_models(workflow)
         ctx = copy.deepcopy(initial_context or {})
         ctx.setdefault("steps", {})
         self.store.create_run(
@@ -73,6 +77,22 @@ class DurableEngine:
             initial_context=ctx,
         )
         return self.resume(rid)
+
+    def fork(
+        self,
+        source_run_id: str,
+        from_node_id: str,
+        *,
+        new_run_id: str | None = None,
+        node_overrides: dict[str, dict[str, Any]] | None = None,
+        context_overrides: dict[str, Any] | None = None,
+        auto_resume: bool = True,
+    ) -> RunResult:
+        run = self.store.fork_run(
+            source_run_id, from_node_id, new_run_id=new_run_id,
+            node_overrides=node_overrides, context_overrides=context_overrides,
+        )
+        return self.resume(run["id"]) if auto_resume else self._build_result(run["id"])
 
     def resume(self, run_id: str) -> RunResult:
         run = self.store.acquire_run(run_id)
@@ -165,16 +185,135 @@ class DurableEngine:
             self.store.mark_running_attempts_interrupted(run_id, node_id=node_id, kind="execute")
 
             # Execute node with retry policy
-            execute = (
-                self._execute_parallel_node if node.type == "parallel"
-                else self._execute_node_with_retries
-            )
+            execute = {
+                "parallel": self._execute_parallel_node,
+                "agent": self._execute_agent_node,
+            }.get(node.type, self._execute_node_with_retries)
             ok, err_msg = execute(
                 run_id, node_id, node, workflow, sandbox, context
             )
             if not ok:
                 self._handle_failure(run_id, workflow, sandbox, err_msg or f"Node '{node_id}' failed")
                 return self._build_result(run_id)
+
+    def _execute_agent_node(
+        self,
+        run_id: str,
+        node_id: str,
+        node: NodeSpec,
+        workflow: WorkflowSpec,
+        sandbox: ToolSandbox,
+        context: dict[str, Any],
+    ) -> tuple[bool, str | None]:
+        transcript: list[dict[str, Any]] = []
+        env = self._eval_env(context)
+        for turn in range(1, node.max_turns + 1):
+            turn_node_id = f"{node_id}::turn_{turn}"
+            attempts = self.store.list_attempts(run_id, turn_node_id, "execute")
+            saved = next((a for a in attempts if a["status"] == "succeeded"), None)
+            if saved:
+                record = saved["output"]
+                if record["action"] == "final":
+                    break
+                transcript.append(record)
+                continue
+
+            self.store.mark_running_attempts_interrupted(run_id, turn_node_id, "execute")
+            approval = self.store.get_latest_approval(run_id, turn_node_id)
+            if approval and approval["status"] == "pending":
+                self.store.release_run(run_id, status="waiting_approval")
+                return True, None
+
+            attempt_id = None
+            proposal = AttemptStart(run_id, turn_node_id, "execute", len(attempts) + 1)
+            started = time.monotonic()
+            try:
+                prompt = (
+                    f"{render_value(node.prompt, env)}\n"
+                    'Return one JSON object: {"action":"tool","tool":"<name>","args":{}} '
+                    'or {"action":"final","answer":<value>}.\n'
+                    f"Allowed tools: {json.dumps(node.allowed_tools)}\n"
+                    f"Transcript: {json.dumps(transcript, ensure_ascii=False)}"
+                )
+                system = str(render_value(node.system, env)) if node.system else None
+                route = select_route(node, prompt, workflow, failed_tier=None)
+                proposal = AttemptStart(
+                    run_id, turn_node_id, "execute", len(attempts) + 1,
+                    {"prompt": prompt, "system": system}, route.tier, route.endpoint.model,
+                )
+                usage = None
+                rollback_meta = None
+                if approval and approval["status"] == "rejected":
+                    raise ApprovalRejectedError(f"Turn '{turn_node_id}' rejected at approval gate")
+                # Replay the approved call. Redacted arguments must be regenerated and matched.
+                record = json.loads(approval["action_summary"]) if approval else None
+                digest = record.get("sha256") if record else None
+                if not approval or digest:
+                    response = call_openai_compatible(
+                        route.endpoint, prompt, system=system, expect_json=True, output_schema=None,
+                    )
+                    record = response["content"]
+                    usage = response.get("usage")
+                    if digest and hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest() != digest:
+                        raise ApprovalRejectedError("Regenerated action differs from approved call")
+                if not isinstance(record, dict):
+                    raise ValueError("Agent response must be a JSON object")
+                if record.get("action") == "final":
+                    attempt_id = self.store.start_attempt(proposal)
+                    validate_output_schema(record["answer"], node.output_schema)
+                elif record.get("action") == "tool":
+                    tool, args = record.get("tool"), record.get("args", {})
+                    if tool not in node.allowed_tools:
+                        raise ValueError(f"Tool '{tool}' is not allowed for agent '{node_id}'")
+                    if not isinstance(args, dict):
+                        raise ValueError("Agent tool args must be a JSON object")
+                    if tool in node.high_risk_tools and approval is None:
+                        summary = redact_secrets(record)
+                        if summary != record:
+                            summary["sha256"] = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+                        self.store.request_approval(
+                            run_id, turn_node_id, json.dumps(summary, ensure_ascii=False),
+                        )
+                        return True, None
+                    attempt_id = self.store.start_attempt(proposal)
+                    result = sandbox.execute(
+                        tool, args, timeout_sec=node.timeout_sec, capture_rollback=node.auto_rollback,
+                    )
+                    rollback_meta = result.rollback_meta
+                    record["observation"] = result.output
+                else:
+                    raise ValueError("Agent action must be 'tool' or 'final'")
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                if attempt_id is None:
+                    attempt_id = self.store.start_attempt(proposal)
+                self.store.fail_attempt(attempt_id, error)
+                return False, error
+
+            self.store.complete_branch_attempt(
+                attempt_id, record, rollback_meta=rollback_meta, usage=usage,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+            if record["action"] == "final":
+                break
+            transcript.append(redact_secrets(record))
+        else:
+            return False, f"Agent node '{node_id}' exceeded max_turns={node.max_turns}"
+
+        # A crash between the final turn and parent commit only repeats this step.
+        answer = record["answer"]
+        context["steps"][node_id] = answer
+        next_node = self._select_next_node(node, context, answer)
+        parents = self.store.list_attempts(run_id, node_id, "execute")
+        parent_id = self.store.start_attempt(AttemptStart(
+            run_id, node_id, "execute", len(parents) + 1, {"turns": turn},
+        ))
+        self.store.complete_attempt_and_advance(StepCompletion(
+            attempt_id=parent_id, run_id=run_id, output_data=answer,
+            new_context=context, next_node_id=next_node,
+            run_status="running" if next_node is not None else "succeeded",
+        ))
+        return True, None
 
     def _execute_parallel_node(
         self,

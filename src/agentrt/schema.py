@@ -53,6 +53,9 @@ class SandboxSpec(BaseModel):
     allowed_commands: list[str] = Field(default_factory=list)
     allowed_env: list[str] = Field(default_factory=lambda: ["PATH", "HOME", "LANG"])
     default_timeout_sec: float = Field(default=15.0, gt=0.0)
+    max_output_bytes: int = Field(default=65536, ge=256)
+    os_isolation: Literal["none", "macos_seatbelt"] = "none"
+    allow_network: bool = True
 
 
 class CompensateSpec(BaseModel):
@@ -67,7 +70,7 @@ class EdgeSpec(BaseModel):
 
 
 class NodeSpec(BaseModel):
-    type: Literal["llm", "tool", "human_gate", "router", "parallel"]
+    type: Literal["llm", "tool", "human_gate", "router", "parallel", "agent"]
     branches: list[str] = Field(default_factory=list)
     max_concurrency: int = Field(default=4, ge=1, le=32)
     retry: RetrySpec = Field(default_factory=RetrySpec)
@@ -83,6 +86,9 @@ class NodeSpec(BaseModel):
     complexity: Literal["low", "high"] = "low"
     escalate_to_cloud_on_retry: bool = True
     expect_json: bool = False
+    max_turns: int = Field(default=5, ge=1, le=20)
+    allowed_tools: list[str] = Field(default_factory=lambda: ["fs_read", "fs_write", "exec"])
+    high_risk_tools: list[str] = Field(default_factory=lambda: ["fs_delete"])
 
     # Tool node fields
     tool: Literal["fs_read", "fs_write", "fs_delete", "exec"] | None = None
@@ -98,6 +104,8 @@ class NodeSpec(BaseModel):
     def _validate_node(self) -> "NodeSpec":
         if self.type == "llm" and not self.prompt:
             raise ValueError("LLM node requires 'prompt'")
+        if self.type == "agent" and not self.prompt:
+            raise ValueError("Agent node requires 'prompt'")
         if self.type == "tool" and not self.tool:
             raise ValueError("Tool node requires 'tool'")
         if self.type == "parallel" and not self.branches:
@@ -126,7 +134,7 @@ class WorkflowSpec(BaseModel):
             if node.type == "parallel":
                 for branch_id in node.branches:
                     branch = self.nodes.get(branch_id)
-                    if branch is None or branch.type in ("parallel", "human_gate"):
+                    if branch is None or branch.type in ("parallel", "human_gate", "agent"):
                         raise ValueError(f"Node '{node_id}' has invalid branch '{branch_id}'")
             for edge in node.edges:
                 if edge.to not in self.nodes:

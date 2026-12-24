@@ -5,11 +5,16 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import uuid
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+from .sandbox import redact_secrets
+from .schema import WorkflowSpec
 
 _SELECT_RUN_BY_ID_SQL = "SELECT * FROM runs WHERE id = ?"
 _FINISH_ATTEMPT_SQL = """
@@ -172,9 +177,9 @@ def _finish_attempt_row(
         _FINISH_ATTEMPT_SQL,
         (
             status,
-            _dumps(fields.get("output_data")),
+            _dumps(redact_secrets(fields.get("output_data"))),
             _dumps(fields.get("rollback_meta")),
-            fields.get("error"),
+            redact_secrets(fields.get("error")),
             fields.get("model_tier"),
             fields.get("model_name"),
             fields.get("duration_ms"),
@@ -257,6 +262,65 @@ class SQLiteStore:
                 (run_id, workflow_name, _dumps(workflow_snapshot), entry_node, _dumps(ctx), now, now),
             )
         return self.get_run(run_id)  # type: ignore[return-value]
+
+    def fork_run(
+        self,
+        source_run_id: str,
+        from_node_id: str,
+        *,
+        new_run_id: str | None = None,
+        node_overrides: dict[str, dict[str, Any]] | None = None,
+        context_overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        new_run_id = new_run_id or f"run_{uuid.uuid4().hex[:12]}"
+        with self._tx(immediate=True) as conn:
+            row = conn.execute(_SELECT_RUN_BY_ID_SQL, (source_run_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Run '{source_run_id}' not found")
+            source = self._decode_run(row)
+            snapshot = deepcopy(source["workflow_snapshot"])
+            nodes = snapshot["nodes"]
+            if from_node_id not in nodes:
+                raise ValueError(f"Unknown fork node '{from_node_id}'")
+            for nid, changes in (node_overrides or {}).items():
+                if nid not in nodes:
+                    raise ValueError(f"Unknown override node '{nid}'")
+                nodes[nid].update(changes)
+            WorkflowSpec.model_validate(snapshot)
+
+            cutoff = conn.execute(
+                "SELECT MIN(id) FROM step_attempts WHERE run_id = ? AND node_id = ?",
+                (source_run_id, from_node_id),
+            ).fetchone()[0]
+            now = _utc_now()
+            conn.execute(
+                """INSERT INTO runs (id, workflow_name, workflow_snapshot_json, status,
+                                     current_node_id, created_at, updated_at)
+                   VALUES (?, ?, ?, 'pending', ?, ?, ?)""",
+                (new_run_id, snapshot["name"], _dumps(snapshot), from_node_id, now, now),
+            )
+            columns = """node_id, kind, attempt_no, status, model_tier, model_name,
+                         duration_ms, prompt_tokens, completion_tokens, total_tokens,
+                         input_json, output_json, rollback_meta_json, error, started_at, finished_at"""
+            conn.execute(
+                f"""INSERT INTO step_attempts (run_id, {columns})
+                    SELECT ?, {columns} FROM step_attempts
+                    WHERE run_id = ? AND kind = 'execute' AND status = 'succeeded'
+                      AND (? IS NULL OR id < ?) AND node_id != ? AND instr(node_id, ?) != 1
+                    ORDER BY id""",
+                (new_run_id, source_run_id, cutoff, cutoff, from_node_id, f"{from_node_id}::turn_"),
+            )
+            context = source["context"].copy()
+            context["steps"] = {
+                nid: _loads(output) for nid, output in conn.execute(
+                    "SELECT node_id, output_json FROM step_attempts WHERE run_id = ? ORDER BY id",
+                    (new_run_id,),
+                )
+            }
+            context.update(context_overrides or {})
+            context["_forked_from"] = {"run_id": source_run_id, "from_node_id": from_node_id}
+            conn.execute("UPDATE runs SET context_json = ? WHERE id = ?", (_dumps(context), new_run_id))
+        return self.get_run(new_run_id)  # type: ignore[return-value]
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -412,7 +476,7 @@ class SQLiteStore:
                     spec.attempt_no,
                     spec.model_tier,
                     spec.model_name,
-                    _dumps(spec.input_data),
+                    _dumps(redact_secrets(spec.input_data)),
                     now,
                 ),
             )

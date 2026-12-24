@@ -133,6 +133,10 @@ def build_app() -> Path:
         "uvicorn.lifespan.on",
         "--hidden-import",
         "webview.platforms.cocoa",
+        "--exclude-module",
+        "pytest",
+        "--exclude-module",
+        "tkinter",
     ]
     if icon and icon.exists():
         cmd.extend(["--icon", str(icon)])
@@ -146,5 +150,39 @@ def build_app() -> Path:
     return app_bundle
 
 
+def build_dmg(app_bundle: Path) -> Path | None:
+    """Package AgentRT.app into a drag-to-Applications macOS DMG using native hdiutil."""
+    if shutil.which("hdiutil") is None:
+        return None
+    staging = ROOT / "build" / "dmg_staging"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    shutil.copytree(app_bundle, staging / app_bundle.name, symlinks=True)
+    (staging / "Applications").symlink_to("/Applications")
+
+    dmg_path = ROOT / "dist" / "AgentRT-arm64.dmg"
+    dmg_path.unlink(missing_ok=True)
+    subprocess.run(
+        [
+            "hdiutil",
+            "create",
+            "-volname",
+            "AgentRT",
+            "-srcfolder",
+            str(staging),
+            "-ov",
+            "-format",
+            "UDZO",
+            str(dmg_path),
+        ],
+        check=True,
+    )
+    shutil.rmtree(staging, ignore_errors=True)
+    print(f"Built macOS DMG: {dmg_path}")
+    return dmg_path
+
+
 if __name__ == "__main__":
-    build_app()
+    bundle = build_app()
+    build_dmg(bundle)

@@ -3,8 +3,10 @@
     runs: [],
     selectedRunId: null,
     selectedSummary: null,
+    inspectedNodeId: null,
     presets: [],
-    pollTimer: null,
+    eventSource: null,
+    listTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -211,7 +213,10 @@
   function inspectNode(nodeId) {
     const summary = state.selectedSummary;
     if (!summary) return;
-    const nodeAttempts = summary.attempts.filter((a) => a.node_id === nodeId);
+    state.inspectedNodeId = nodeId;
+    const nodeAttempts = summary.attempts.filter(
+      (a) => a.node_id === nodeId || a.node_id.startsWith(`${nodeId}::turn_`)
+    );
     const nodeSpec = summary.run.workflow_snapshot?.nodes?.[nodeId] || {};
     $("inspector-title").textContent = `节点详情：${nodeId}`;
     $("inspector-body").textContent = JSON.stringify(
@@ -219,6 +224,7 @@
       null,
       2
     );
+    $("btn-fork-node").hidden = !summary.run.workflow_snapshot?.nodes?.[nodeId];
     $("inspector-panel").hidden = false;
   }
 
@@ -242,6 +248,8 @@
         <td><button type="button" class="btn-ghost">查看 I/O</button></td>
       `;
       tr.querySelector("button").addEventListener("click", () => {
+        state.inspectedNodeId = null;
+        $("btn-fork-node").hidden = true;
         $("inspector-title").textContent = `Attempt #${att.attempt_no} · ${att.node_id} (${att.kind})`;
         $("inspector-body").textContent = JSON.stringify(att, null, 2);
         $("inspector-panel").hidden = false;
@@ -285,10 +293,48 @@
     renderAttempts(summary);
   }
 
-  async function refreshRuns() {
+  function closeEventStream() {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    $("sse-badge").hidden = true;
+  }
+
+  function subscribeRunStream(runId) {
+    closeEventStream();
+    if (typeof EventSource === "undefined") return;
+    const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
+    state.eventSource = es;
+    $("sse-badge").hidden = false;
+
+    es.addEventListener("snapshot", (ev) => {
+      if (state.selectedRunId !== runId) return;
+      try {
+        state.selectedSummary = JSON.parse(ev.data);
+        renderDetail(state.selectedSummary);
+        refreshRunListOnly();
+      } catch {
+        // ignore malformed chunk
+      }
+    });
+    es.addEventListener("done", () => {
+      closeEventStream();
+      refreshRunListOnly();
+    });
+    es.onerror = () => {
+      closeEventStream();
+    };
+  }
+
+  async function refreshRunListOnly() {
     const data = await api("/api/runs");
     state.runs = data.runs || [];
     renderRunList();
+  }
+
+  async function refreshRuns() {
+    await refreshRunListOnly();
     if (state.selectedRunId) {
       await loadSelectedRun();
     } else if (state.runs.length && !$("run-detail").hidden) {
@@ -308,9 +354,11 @@
 
   async function selectRun(runId) {
     state.selectedRunId = runId;
+    state.inspectedNodeId = null;
     $("inspector-panel").hidden = true;
     renderRunList();
     await loadSelectedRun();
+    subscribeRunStream(runId);
   }
 
   // Fallback light-dismiss when closedby="any" is unsupported (Safari/WebKit)
@@ -391,9 +439,129 @@
           }),
         });
         showToast(choice === "approve" ? "已批准并继续执行" : "已拒绝，正在触发 Saga 回滚");
-        setTimeout(refreshRuns, 250);
+        subscribeRunStream(state.selectedRunId);
+        setTimeout(refreshRunListOnly, 250);
       } catch (err) {
         showToast(`审批操作失败：${err.message}`);
+      }
+    });
+
+    // Checkpoint Fork modal
+    const forkDialog = $("fork-dialog");
+    $("btn-fork-node").addEventListener("click", () => {
+      const nodeId = state.inspectedNodeId;
+      const summary = state.selectedSummary;
+      if (!nodeId || !summary) return;
+      const spec = summary.run.workflow_snapshot?.nodes?.[nodeId] || {};
+      $("fork-source-run").textContent = summary.run.id;
+      $("fork-node-id").textContent = nodeId;
+      const hasPrompt = spec.type === "llm" || spec.type === "agent";
+      const hasArgs = spec.type === "tool";
+      $("fork-prompt-wrap").hidden = !hasPrompt;
+      $("fork-args-wrap").hidden = !hasArgs;
+      $("fork-prompt").value = hasPrompt ? (spec.prompt || "") : "";
+      $("fork-args").value = hasArgs ? JSON.stringify(spec.args || {}, null, 2) : "";
+      forkDialog.showModal();
+    });
+
+    forkDialog.addEventListener("close", async () => {
+      const choice = forkDialog.returnValue;
+      forkDialog.returnValue = "";
+      if (choice !== "fork") return;
+      const nodeId = state.inspectedNodeId;
+      const sourceRunId = state.selectedRunId;
+      if (!nodeId || !sourceRunId) return;
+      try {
+        const override = {};
+        if (!$("fork-prompt-wrap").hidden && $("fork-prompt").value.trim()) {
+          override.prompt = $("fork-prompt").value;
+        }
+        if (!$("fork-args-wrap").hidden && $("fork-args").value.trim()) {
+          override.args = JSON.parse($("fork-args").value);
+        }
+        const resp = await api(`/api/runs/${encodeURIComponent(sourceRunId)}/fork`, {
+          method: "POST",
+          body: JSON.stringify({
+            from_node_id: nodeId,
+            node_overrides: Object.keys(override).length ? { [nodeId]: override } : null,
+            resume: true,
+          }),
+        });
+        showToast(`已从 ${nodeId} 分叉出新运行：${resp.run_id}`);
+        await selectRun(resp.run_id);
+        await refreshRunListOnly();
+      } catch (err) {
+        showToast(`分叉失败：${err.message}`);
+      }
+    });
+
+    // Global Model Providers & Ollama Discovery modal
+    const providersDialog = $("providers-dialog");
+    $("btn-providers").addEventListener("click", async () => {
+      try {
+        const cfg = await api("/api/providers");
+        $("providers-config-path").textContent = cfg.config_path;
+        const local = cfg.models?.local || {};
+        const cloud = cfg.models?.cloud || {};
+        $("local-base-url").value = local.base_url || "http://127.0.0.1:11434/v1";
+        $("local-model").value = local.model || "";
+        $("cloud-base-url").value = cloud.base_url || "";
+        $("cloud-model").value = cloud.model || "";
+        $("cloud-key-env").value = cloud.api_key_env || "OPENAI_API_KEY";
+        $("ollama-scan-status").textContent = "";
+        providersDialog.showModal();
+      } catch (err) {
+        showToast(`读取模型配置失败：${err.message}`);
+      }
+    });
+
+    $("btn-scan-ollama").addEventListener("click", async () => {
+      $("ollama-scan-status").textContent = "正在扫描本机 Ollama…";
+      try {
+        const rawBase = $("local-base-url").value.trim() || "http://127.0.0.1:11434/v1";
+        const hostBase = rawBase.replace(/\/v1\/?$/, "");
+        const res = await api(`/api/providers/ollama?base_url=${encodeURIComponent(hostBase)}`);
+        const dl = $("ollama-models-list");
+        dl.innerHTML = "";
+        for (const m of res.models || []) {
+          const opt = document.createElement("option");
+          opt.value = m;
+          dl.appendChild(opt);
+        }
+        if (res.models?.length) {
+          if (!$("local-model").value.trim()) $("local-model").value = res.models[0];
+          $("ollama-scan-status").textContent = `已发现 ${res.models.length} 个本机模型：${res.models.join(", ")}`;
+        } else {
+          $("ollama-scan-status").textContent = "未检测到运行中的本机 Ollama（可先运行 ollama serve）";
+        }
+      } catch (err) {
+        $("ollama-scan-status").textContent = `扫描失败：${err.message}`;
+      }
+    });
+
+    providersDialog.addEventListener("close", async () => {
+      const choice = providersDialog.returnValue;
+      providersDialog.returnValue = "";
+      if (choice !== "save") return;
+      try {
+        const models = {};
+        if ($("local-base-url").value.trim() && $("local-model").value.trim()) {
+          models.local = {
+            base_url: $("local-base-url").value.trim(),
+            model: $("local-model").value.trim(),
+          };
+        }
+        if ($("cloud-base-url").value.trim() && $("cloud-model").value.trim()) {
+          models.cloud = {
+            base_url: $("cloud-base-url").value.trim(),
+            model: $("cloud-model").value.trim(),
+            api_key_env: $("cloud-key-env").value.trim() || null,
+          };
+        }
+        await api("/api/providers", { method: "PUT", body: JSON.stringify({ models }) });
+        showToast("已保存全局模型配置");
+      } catch (err) {
+        showToast(`保存配置失败：${err.message}`);
       }
     });
   }
@@ -429,7 +597,8 @@
       try {
         await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/resume`, { method: "POST" });
         showToast(`已触发断点续跑：${state.selectedRunId}`);
-        setTimeout(refreshRuns, 250);
+        subscribeRunStream(state.selectedRunId);
+        setTimeout(refreshRunListOnly, 250);
       } catch (err) {
         showToast(`续跑失败：${err.message}`);
       }
@@ -452,7 +621,7 @@
     if (state.presets.length) applyPreset(state.presets[0].id);
 
     await refreshRuns();
-    state.pollTimer = setInterval(refreshRuns, 1500);
+    state.listTimer = setInterval(refreshRunListOnly, 4000);
   }
 
   boot().catch((err) => showToast(`初始化失败：${err.message}`));
