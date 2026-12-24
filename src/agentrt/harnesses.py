@@ -258,6 +258,49 @@ def _scan(dirs: list[Path], *, skill: bool) -> list[dict[str, Any]]:
     return records
 
 
+def _scan_codex_system_agents(home: Path) -> list[dict[str, Any]]:
+    """Discover Codex built-in system agents under ~/.codex/skills/.system/."""
+    sys_dir = home / ".codex" / "skills" / ".system"
+    if not sys_dir.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    for skill_md in sorted(sys_dir.glob("*/SKILL.md")):
+        if skill_md.is_symlink() or not skill_md.is_file():
+            continue
+        folder = skill_md.parent
+        meta, body = _markdown(skill_md)
+        name = meta.get("name") if isinstance(meta.get("name"), str) and meta["name"].strip() else folder.name
+        first_line = next(
+            (s.strip() for s in body.splitlines() if s.strip() and not s.lstrip().startswith("#")),
+            "",
+        )
+        desc = (
+            meta.get("description")
+            if isinstance(meta.get("description"), str) and meta["description"].strip()
+            else first_line
+        )
+        openai_yaml = folder / "agents" / "openai.yaml"
+        if not openai_yaml.is_symlink() and openai_yaml.is_file():
+            try:
+                ydata = yaml.safe_load(openai_yaml.read_text(encoding="utf-8", errors="replace")) or {}
+                iface = ydata.get("interface", {}) if isinstance(ydata, dict) else {}
+                if isinstance(iface, dict) and isinstance(iface.get("short_description"), str):
+                    desc = iface["short_description"].strip()
+            except (OSError, yaml.YAMLError):
+                pass
+        records.append(
+            redact_secrets(
+                {
+                    "path": str(skill_md),
+                    "name": name.strip(),
+                    "description": desc.strip(),
+                    "scope": "system",
+                }
+            )
+        )
+    return records
+
+
 def _discover(harness_id: str, home: Path, project: Path, search_path: str) -> dict[str, Any]:
     spec = _CATALOG[harness_id]
     binary = _binary(spec.bins, search_path)
@@ -273,6 +316,10 @@ def _discover(harness_id: str, home: Path, project: Path, search_path: str) -> d
     agents, skills = directories(spec.agents), directories(spec.skills)
     default_model = redact_secrets(_default_model(config)) if config else None
     discovered_agents = _scan(agents, skill=False)
+    if harness_id == "codex":
+        for sys_agent in _scan_codex_system_agents(home):
+            if not any(a["name"] == sys_agent["name"] for a in discovered_agents):
+                discovered_agents.append(sys_agent)
     for custom in load_custom_agents():
         if custom.get("harness") == harness_id:
             if not any(a["name"] == custom["name"] for a in discovered_agents):
@@ -322,6 +369,9 @@ def resolve_harness_agent(
     for agent in info["agents"]:
         if agent["name"] == agent_name:
             return info, agent
+    for skill in info["skills"]:
+        if skill["name"] == agent_name:
+            return info, {**skill, "scope": "skill"}
     raise ValueError(f"Agent '{agent_name}' not found for harness '{harness_id}'")
 
 
@@ -330,6 +380,7 @@ def build_harness_command(
     agent_name: str | None = None, agent_body: str | None = None, extra_args: list[str] | None = None,
 ) -> list[str]:
     extra = extra_args or []
+    use_native_agy_agent = harness_id == "antigravity" and bool(agent_name) and not agent_body
     if agent_body and harness_id != "claude":
         prompt = f"[Agent: {agent_name}]\n{agent_body[:8000]}\n\nTask:\n{prompt}"
     model_args = ["-m", model] if model else []
@@ -341,7 +392,11 @@ def build_harness_command(
         return [binary_path, "-p", *model_args, *agent_args, *extra, prompt]
     if harness_id == "gemini":
         return [binary_path, "-p", prompt, *model_args, *extra]
-    if harness_id in ("antigravity", "cursor"):
+    if harness_id == "antigravity":
+        agy_model = ["--model", model] if model else []
+        agy_agent = ["--agent", agent_name] if use_native_agy_agent and agent_name else []
+        return [binary_path, "-p", prompt, *agy_model, *agy_agent, *extra]
+    if harness_id == "cursor":
         return [binary_path, *extra, prompt]
     if harness_id == "opencode":
         return [binary_path, "run", *model_args, *extra, prompt]

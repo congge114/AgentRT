@@ -105,6 +105,27 @@ def test_harness_node_and_parallel_multi_harness_execution(tmp_path, monkeypatch
     assert build_harness_command("gemini", "gemini", "task", model="m") == [
         "gemini", "-p", "task", "-m", "m"
     ]
+    assert build_harness_command("antigravity", "/bin/agy", "audit", model="pro", agent_name="badtest-auditor") == [
+        "/bin/agy", "-p", "audit", "--model", "pro", "--agent", "badtest-auditor"
+    ]
+
+
+def test_codex_system_agents_and_skill_resolution(tmp_path):
+    home = tmp_path / "home"
+    _fake_binary(home, "codex")
+    _write(home / ".codex/skills/.system/review-agent/SKILL.md", "---\nname: review-agent\n---\nReview changes")
+    _write(
+        home / ".codex/skills/.system/review-agent/agents/openai.yaml",
+        "interface:\n  short_description: Find actionable bugs\n",
+    )
+    _write(home / ".codex/skills/frontend-design/SKILL.md", "---\nname: frontend-design\n---\nDesign UI")
+
+    report = discover_harnesses(home_dir=home, project_dir=tmp_path, path_env="")
+    codex = next(r for r in report["harnesses"] if r["id"] == "codex")
+    assert any(a["name"] == "review-agent" and a["scope"] == "system" and a["description"] == "Find actionable bugs" for a in codex["agents"])
+    # Skills can also be resolved directly as selectable agents
+    _, resolved_skill = resolve_harness_agent("codex", "frontend-design", home_dir=home, project_dir=tmp_path, path_env="")
+    assert resolved_skill is not None and resolved_skill["scope"] == "skill"
 
 
 def test_cli_harnesses_command_outputs_json(tmp_path, monkeypatch):

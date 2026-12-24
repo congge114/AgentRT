@@ -414,7 +414,8 @@ class DurableEngine:
                 node.harness, node.agent, project_dir=Path(workflow.sandbox.workspace_root).resolve()
             )
             body = None
-            if agent and node.harness != "claude":
+            is_native_agy = node.harness == "antigravity" and agent and agent.get("scope") not in ("custom", "skill")
+            if agent and node.harness != "claude" and not is_native_agy:
                 if agent.get("path"):
                     body = load_agent_body(Path(agent["path"]))
                 elif agent.get("prompt_body"):
