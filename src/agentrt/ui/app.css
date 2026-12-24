@@ -361,6 +361,20 @@ html, body {
 
 .btn-ghost-bordered:hover { color: var(--text-primary); border-color: var(--accent); }
 
+.label-with-action {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.inline-input-btn {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+
 .run-detail:not([hidden]) {
   display: flex;
   flex-direction: column;

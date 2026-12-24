@@ -22,7 +22,14 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .engine import DurableEngine
-from .harnesses import discover_harnesses
+from .harnesses import (
+    add_custom_agent,
+    default_custom_agents_path,
+    delete_custom_agent,
+    discover_harnesses,
+    inspect_agent_file,
+    load_custom_agents,
+)
 from .providers import (
     default_config_path,
     discover_ollama_models,
@@ -229,6 +236,19 @@ class ProviderConfigRequest(BaseModel):
     models: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
+class CustomAgentRequest(BaseModel):
+    name: str | None = None
+    harness: str
+    model: str | None = None
+    path: str | None = None
+    description: str | None = None
+    prompt_body: str | None = None
+
+
+class InspectFileRequest(BaseModel):
+    path: str
+
+
 def _notify_macos_hitl(run_id: str, summary: str) -> None:
     """Fire a non-blocking native macOS notification when a run pauses for HITL approval."""
     if sys.platform != "darwin" or os.environ.get("PYTEST_CURRENT_TEST"):
@@ -345,6 +365,58 @@ def create_app(db_path: str | Path) -> FastAPI:
     def list_harnesses(project_dir: str | None = None) -> dict[str, Any]:
         proj = Path(project_dir).expanduser().resolve() if project_dir else workspace_root
         return discover_harnesses(project_dir=proj)
+
+    @app.get("/api/agents/custom")
+    def get_custom_agents() -> dict[str, Any]:
+        return {
+            "config_path": str(default_custom_agents_path()),
+            "agents": load_custom_agents(),
+        }
+
+    @app.post("/api/agents/inspect-file")
+    def inspect_existing_agent_file(req: InspectFileRequest) -> dict[str, Any]:
+        try:
+            return inspect_agent_file(req.path)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/agents/custom")
+    def create_custom_agent(req: CustomAgentRequest) -> dict[str, Any]:
+        try:
+            saved = add_custom_agent(req.model_dump(exclude_none=True))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"agent": saved}
+
+    @app.delete("/api/agents/custom/{agent_id}")
+    def remove_custom_agent(agent_id: str) -> dict[str, Any]:
+        if not delete_custom_agent(agent_id):
+            raise HTTPException(status_code=404, detail=f"Custom agent '{agent_id}' not found")
+        return {"deleted": True, "id": agent_id}
+
+    @app.post("/api/system/pick-agent-file")
+    def pick_agent_file() -> dict[str, Any]:
+        """Open native macOS Finder file chooser to pick an existing .md agent file."""
+        if sys.platform != "darwin" or os.environ.get("PYTEST_CURRENT_TEST"):
+            raise HTTPException(status_code=400, detail="Native file chooser is only available on macOS")
+        script = (
+            'POSIX path of (choose file with prompt "选择电脑上已有的 Agent 定义文件 (.md)" '
+            'of type {"public.text", "net.daringfireball.markdown", "md"})'
+        )
+        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if proc.returncode != 0:
+            return {"cancelled": True}
+        chosen = proc.stdout.strip()
+        if not chosen:
+            return {"cancelled": True}
+        try:
+            return {"cancelled": False, "file": inspect_agent_file(chosen)}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/runs/{run_id}/events")
     async def stream_run_events(run_id: str, once: bool = False) -> StreamingResponse:

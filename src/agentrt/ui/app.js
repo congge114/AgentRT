@@ -32,6 +32,7 @@
     inspectedNodeId: null,
     presets: [],
     harnesses: [],
+    customAgents: [],
     providers: {},
     ollamaModels: [],
     workspaceRoot: ".",
@@ -102,6 +103,18 @@
       }
       if (agentDefault && !candidates.includes(agentDefault)) {
         candidates.unshift(agentDefault);
+      }
+    } else if (execVal.startsWith("custom_llm:")) {
+      const customId = execVal.slice("custom_llm:".length);
+      const ag = state.customAgents.find((a) => a.id === customId);
+      const tier = ag?.harness === "llm_local" ? "local" : "cloud";
+      const saved = ag?.model || state.providers?.[tier]?.model || "";
+      if (saved) {
+        defaultLabel = `默认（${saved}）`;
+        candidates.push(saved);
+      }
+      for (const m of [...state.ollamaModels, "gpt-4o-mini", "gpt-4o", "deepseek-chat"]) {
+        if (!candidates.includes(m)) candidates.push(m);
       }
     } else if (execVal === "model:local") {
       const saved = state.providers?.local?.model;
@@ -191,6 +204,16 @@
       lines.push(`    harness: ${harnessId}`);
       if (agentName) lines.push(`    agent: ${agentName}`);
       if (chosenModel) lines.push(`    model: ${yamlQuote(chosenModel)}`);
+    } else if (execVal.startsWith("custom_llm:")) {
+      const customId = execVal.slice("custom_llm:".length);
+      const ag = state.customAgents.find((a) => a.id === customId);
+      const tier = ag?.harness === "llm_local" ? "local" : "cloud";
+      lines.push("    type: llm");
+      lines.push(`    tier: ${tier}`);
+      const effModel = chosenModel || ag?.model;
+      if (effModel) lines.push(`    model: ${yamlQuote(effModel)}`);
+      const sysPrompt = ag?.prompt_body || ag?.description;
+      if (sysPrompt) lines.push(`    system: ${yamlQuote(sysPrompt)}`);
     } else if (execVal === "model:local" || execVal === "model:cloud") {
       const tier = execVal.split(":")[1];
       lines.push("    type: llm");
@@ -213,18 +236,29 @@
 
   function populateSimpleExecutors() {
     const sel = $("simple-executor");
+    const prev = sel.value;
     sel.innerHTML = "";
     const options = [];
     for (const h of state.harnesses) {
       if (!h.installed) continue;
       options.push({
         value: `harness:${h.id}::${h.default_model || ""}`,
-        label: `本机 ${h.id}${h.default_model ? `（默认模型 ${h.default_model}）` : ""}`,
+        label: `本机 ${h.id}${h.default_model ? `（默认 ${h.default_model}）` : ""}`,
       });
       for (const ag of h.agents || []) {
+        const tag = ag.scope === "custom" ? "已添加助手" : "本机专职助手";
         options.push({
           value: `harness:${h.id}:${ag.name}:${ag.model || h.default_model || ""}`,
-          label: `本机专职助手：${ag.name}（通过 ${h.id} 运行）`,
+          label: `${tag}：${ag.name}（通过 ${h.id} 运行）`,
+        });
+      }
+    }
+    for (const ag of state.customAgents) {
+      if (ag.harness === "llm_local" || ag.harness === "llm_cloud") {
+        const labelTier = ag.harness === "llm_local" ? "本地 Ollama" : "云端模型";
+        options.push({
+          value: `custom_llm:${ag.id}`,
+          label: `已添加助手：${ag.name}（${labelTier}）`,
         });
       }
     }
@@ -237,6 +271,9 @@
       opt.value = item.value;
       opt.textContent = item.label;
       sel.appendChild(opt);
+    }
+    if (prev && options.some((o) => o.value === prev)) {
+      sel.value = prev;
     }
     if (!$("simple-workspace").value.trim()) {
       $("simple-workspace").value = state.workspaceRoot;
@@ -866,10 +903,105 @@
 
     // Local Harnesses & Agents discovery modal
     const harnessesDialog = $("harnesses-dialog");
+    const addAgentDialog = $("add-agent-dialog");
+
+    function populateAddAgentHarnesses() {
+      const sel = $("agent-harness");
+      sel.innerHTML = "";
+      for (const h of state.harnesses) {
+        const opt = document.createElement("option");
+        opt.value = h.id;
+        opt.textContent = `${h.id}${h.installed ? "（本机已安装）" : "（未安装）"}`;
+        sel.appendChild(opt);
+      }
+      const localOpt = document.createElement("option");
+      localOpt.value = "llm_local";
+      localOpt.textContent = "本地免费模型（Ollama）";
+      sel.appendChild(localOpt);
+      const cloudOpt = document.createElement("option");
+      cloudOpt.value = "llm_cloud";
+      cloudOpt.textContent = "云端大模型（OpenAI 兼容）";
+      sel.appendChild(cloudOpt);
+    }
+
+    function openAddAgentModal() {
+      populateAddAgentHarnesses();
+      populateForkModelDatalist();
+      $("agent-file-path").value = "";
+      $("agent-name").value = "";
+      $("agent-model").value = "";
+      $("agent-desc").value = "";
+      $("agent-body").value = "";
+      addAgentDialog.showModal();
+    }
+
+    function applyInspectedAgentFile(fileInfo) {
+      $("agent-file-path").value = fileInfo.path || "";
+      if (fileInfo.name) $("agent-name").value = fileInfo.name;
+      if (fileInfo.description) $("agent-desc").value = fileInfo.description;
+      if (fileInfo.model) $("agent-model").value = fileInfo.model;
+      showToast(`已读取已有 Agent：${fileInfo.name}`);
+    }
+
+    $("btn-open-add-agent").addEventListener("click", openAddAgentModal);
+    $("btn-simple-add-agent").addEventListener("click", () => {
+      newRunDialog.close();
+      openAddAgentModal();
+    });
+
+    $("btn-pick-agent-file").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/system/pick-agent-file", { method: "POST" });
+        if (!res.cancelled && res.file) {
+          applyInspectedAgentFile(res.file);
+        }
+      } catch (err) {
+        showToast(`打开文件选择器失败：${err.message}`);
+      }
+    });
+
+    $("btn-load-agent-file").addEventListener("click", async () => {
+      const p = $("agent-file-path").value.trim();
+      if (!p) return showToast("请先输入或选择一个 .md 文件路径");
+      try {
+        const info = await api("/api/agents/inspect-file", {
+          method: "POST",
+          body: JSON.stringify({ path: p }),
+        });
+        applyInspectedAgentFile(info);
+      } catch (err) {
+        showToast(`读取文件失败：${err.message}`);
+      }
+    });
+
+    addAgentDialog.addEventListener("close", async () => {
+      const choice = addAgentDialog.returnValue;
+      addAgentDialog.returnValue = "";
+      if (choice !== "add") return;
+      try {
+        const res = await api("/api/agents/custom", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("agent-name").value.trim() || null,
+            harness: $("agent-harness").value,
+            model: $("agent-model").value.trim() || null,
+            path: $("agent-file-path").value.trim() || null,
+            description: $("agent-desc").value.trim() || null,
+            prompt_body: $("agent-body").value.trim() || null,
+          }),
+        });
+        showToast(`已添加助手：${res.agent.name}`);
+        await loadHarnessesIntoDialog();
+      } catch (err) {
+        showToast(`添加失败：${err.message}`);
+      }
+    });
+
     async function loadHarnessesIntoDialog() {
       $("harnesses-summary").textContent = "正在扫描本机已安装的 AI 助手…";
       const data = await api("/api/harnesses");
       state.harnesses = data.harnesses || [];
+      state.customAgents = data.custom_agents || [];
       populateSimpleExecutors();
       const s = data.summary || {};
       $("harnesses-summary").textContent =
@@ -878,6 +1010,48 @@
 
       const container = $("harnesses-container");
       container.innerHTML = "";
+
+      // Show custom LLM-backed agents card if any
+      const llmCustom = state.customAgents.filter(
+        (a) => a.harness === "llm_local" || a.harness === "llm_cloud"
+      );
+      if (llmCustom.length) {
+        const card = document.createElement("article");
+        card.className = "harness-card";
+        card.innerHTML = `
+          <div class="harness-card-head">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <strong>自定义模型助手</strong>
+              <span class="badge succeeded">已添加 ${llmCustom.length} 个</span>
+            </div>
+          </div>
+        `;
+        for (const ag of llmCustom) {
+          const row = document.createElement("div");
+          row.className = "harness-agent-row";
+          row.innerHTML = `
+            <div class="harness-agent-info">
+              <div class="harness-agent-name">${escapeHtml(ag.name)} <span class="badge">${escapeHtml(ag.model || ag.harness)}</span></div>
+              <div class="harness-agent-desc" title="${escapeHtml(ag.description || ag.path || "")}">${escapeHtml(ag.description || ag.path || "自定义角色提示词")}</div>
+            </div>
+            <div class="inspector-actions">
+              <button type="button" class="btn btn-primary btn-sm btn-use-custom">派给它</button>
+              <button type="button" class="btn-ghost btn-del-custom">移除</button>
+            </div>
+          `;
+          row.querySelector(".btn-use-custom").addEventListener("click", () => {
+            openSimpleWithExecutor(`custom_llm:${ag.id}`);
+          });
+          row.querySelector(".btn-del-custom").addEventListener("click", async () => {
+            await api(`/api/agents/custom/${encodeURIComponent(ag.id)}`, { method: "DELETE" });
+            showToast(`已移除助手：${ag.name}`);
+            await loadHarnessesIntoDialog();
+          });
+          card.appendChild(row);
+        }
+        container.appendChild(card);
+      }
+
       const sorted = [...state.harnesses].sort(
         (a, b) => Number(b.installed) - Number(a.installed) || (b.agents?.length || 0) - (a.agents?.length || 0)
       );
@@ -911,16 +1085,27 @@
           for (const ag of h.agents) {
             const row = document.createElement("div");
             row.className = "harness-agent-row";
+            const customBadge = ag.scope === "custom" ? `<span class="badge succeeded">手动添加</span>` : "";
             row.innerHTML = `
               <div class="harness-agent-info">
-                <div class="harness-agent-name">${escapeHtml(ag.name)}</div>
-                <div class="harness-agent-desc" title="${escapeHtml(ag.description || ag.path)}">${escapeHtml(ag.description || ag.path)}</div>
+                <div class="harness-agent-name">${escapeHtml(ag.name)} ${customBadge}</div>
+                <div class="harness-agent-desc" title="${escapeHtml(ag.description || ag.path || "")}">${escapeHtml(ag.description || ag.path || "")}</div>
               </div>
-              ${h.installed ? `<button type="button" class="btn btn-primary btn-sm">派给它</button>` : ""}
+              <div class="inspector-actions">
+                ${h.installed ? `<button type="button" class="btn btn-primary btn-sm btn-pick-ag">派给它</button>` : ""}
+                ${ag.scope === "custom" && ag.id ? `<button type="button" class="btn-ghost btn-del-ag">移除</button>` : ""}
+              </div>
             `;
             if (h.installed) {
-              row.querySelector("button").addEventListener("click", () => {
+              row.querySelector(".btn-pick-ag").addEventListener("click", () => {
                 openSimpleWithExecutor(`harness:${h.id}:${ag.name}:${ag.model || h.default_model || ""}`);
+              });
+            }
+            if (ag.scope === "custom" && ag.id) {
+              row.querySelector(".btn-del-ag").addEventListener("click", async () => {
+                await api(`/api/agents/custom/${encodeURIComponent(ag.id)}`, { method: "DELETE" });
+                showToast(`已移除助手：${ag.name}`);
+                await loadHarnessesIntoDialog();
               });
             }
             card.appendChild(row);
@@ -1007,6 +1192,7 @@
     ]);
     state.workspaceRoot = health.workspace_root || ".";
     state.harnesses = harnessesData.harnesses || [];
+    state.customAgents = harnessesData.custom_agents || [];
     state.providers = providersData.models || {};
     state.ollamaModels = ollamaData.models || [];
     $("version-label").textContent = `v${health.version} · 多 Agent 调度台`;

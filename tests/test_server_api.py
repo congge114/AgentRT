@@ -120,3 +120,29 @@ def test_desktop_api_providers_and_ollama_scan(tmp_path: Path, monkeypatch) -> N
     h_body = harnesses_res.json()
     assert "harnesses" in h_body and "summary" in h_body
     assert any(item["id"] == "codex" for item in h_body["harnesses"])
+
+    # Import & manage an existing local .md agent file
+    monkeypatch.setenv("AGENTRT_AGENTS_CONFIG", str(tmp_path / "custom_agents.yaml"))
+    md_agent = tmp_path / "sql-reviewer.md"
+    md_agent.write_text(
+        "---\nname: sql-reviewer\ndescription: Audits SQL migrations\nmodel: gpt-6.3-astra\n---\nCheck indexes.\n",
+        encoding="utf-8",
+    )
+    inspected = client.post("/api/agents/inspect-file", json={"path": str(md_agent)})
+    assert inspected.status_code == 200
+    assert inspected.json()["name"] == "sql-reviewer"
+    assert inspected.json()["model"] == "gpt-6.3-astra"
+
+    created = client.post(
+        "/api/agents/custom",
+        json={"harness": "codex", "path": str(md_agent)},
+    )
+    assert created.status_code == 200
+    custom_id = created.json()["agent"]["id"]
+
+    h_after = client.get("/api/harnesses").json()
+    codex_entry = next(h for h in h_after["harnesses"] if h["id"] == "codex")
+    assert any(a["name"] == "sql-reviewer" and a["scope"] == "custom" for a in codex_entry["agents"])
+
+    deleted = client.delete(f"/api/agents/custom/{custom_id}")
+    assert deleted.status_code == 200 and deleted.json()["deleted"] is True

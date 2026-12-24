@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import tomllib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -108,6 +110,125 @@ def load_agent_body(path: Path) -> str:
     return _markdown(path)[1][:8000]
 
 
+def default_custom_agents_path() -> Path:
+    return Path(os.environ.get("AGENTRT_AGENTS_CONFIG") or "~/.agentrt/custom_agents.yaml").expanduser()
+
+
+def load_custom_agents(path: str | Path | None = None) -> list[dict[str, Any]]:
+    target = Path(path).expanduser() if path else default_custom_agents_path()
+    if not target.exists():
+        return []
+    try:
+        raw = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return []
+    items = raw.get("agents", []) if isinstance(raw, dict) else []
+    if not isinstance(items, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, dict) and item.get("name") and item.get("harness"):
+            result.append(redact_secrets(dict(item)))
+    return result
+
+
+def save_custom_agents(agents: list[dict[str, Any]], path: str | Path | None = None) -> Path:
+    target = Path(path).expanduser() if path else default_custom_agents_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        yaml.safe_dump({"agents": redact_secrets(agents)}, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    return target
+
+
+def inspect_agent_file(file_path: str | Path) -> dict[str, Any]:
+    """Read safe metadata (name, description, model) from an existing agent markdown file."""
+    target = Path(file_path).expanduser().resolve()
+    if not target.exists() or not target.is_file():
+        raise FileNotFoundError(f"Agent file not found: {target}")
+    meta, body = _markdown(target)
+    stem = target.parent.name if target.name.lower() in ("agent.md", "skill.md") else target.stem
+    first_line = next(
+        (s.strip() for s in body.splitlines() if s.strip() and not s.lstrip().startswith("#")),
+        "",
+    )
+    name = meta.get("name") if isinstance(meta.get("name"), str) and meta["name"].strip() else stem
+    desc = (
+        meta.get("description")
+        if isinstance(meta.get("description"), str) and meta["description"].strip()
+        else first_line
+    )
+    model = meta.get("model") if isinstance(meta.get("model"), str) and meta["model"].strip() else None
+    return redact_secrets(
+        {
+            "path": str(target),
+            "name": name.strip(),
+            "description": desc.strip(),
+            "model": model.strip() if model else None,
+            "prompt_body": body[:8000],
+        }
+    )
+
+
+def add_custom_agent(
+    entry: dict[str, Any], path: str | Path | None = None
+) -> dict[str, Any]:
+    """Register an existing local agent file or custom agent profile."""
+    harness_id = str(entry.get("harness", "")).strip()
+    valid_harnesses = set(_CATALOG) | {"llm_local", "llm_cloud"}
+    if harness_id not in valid_harnesses:
+        raise ValueError(f"Unsupported harness '{harness_id}'")
+
+    file_meta: dict[str, Any] = {}
+    raw_file = str(entry.get("path") or "").strip()
+    if raw_file:
+        file_meta = inspect_agent_file(raw_file)
+
+    name = str(entry.get("name") or file_meta.get("name") or "").strip()
+    if not name:
+        raise ValueError("Agent name is required")
+
+    description = str(entry.get("description") or file_meta.get("description") or "").strip()
+    model = str(entry.get("model") or file_meta.get("model") or "").strip() or None
+    prompt_body = str(entry.get("prompt_body") or "").strip() or None
+
+    agents = load_custom_agents(path)
+    agent_id = str(entry.get("id") or f"custom_{uuid.uuid4().hex[:8]}").strip()
+    record: dict[str, Any] = {
+        "id": agent_id,
+        "name": name,
+        "harness": harness_id,
+        "description": description,
+        "scope": "custom",
+    }
+    if model:
+        record["model"] = model
+    if file_meta.get("path"):
+        record["path"] = file_meta["path"]
+    if prompt_body:
+        record["prompt_body"] = prompt_body[:8000]
+
+    # Replace existing entry with same id or same (harness, name)
+    agents = [
+        a
+        for a in agents
+        if a.get("id") != agent_id and not (a.get("harness") == harness_id and a.get("name") == name)
+    ]
+    agents.append(record)
+    save_custom_agents(agents, path)
+    return record
+
+
+def delete_custom_agent(agent_id: str, path: str | Path | None = None) -> bool:
+    agents = load_custom_agents(path)
+    filtered = [a for a in agents if a.get("id") != agent_id]
+    if len(filtered) == len(agents):
+        return False
+    save_custom_agents(filtered, path)
+    return True
+
+
 def _scan(dirs: list[Path], *, skill: bool) -> list[dict[str, Any]]:
     records = []
     nested = "SKILL.md" if skill else "agent.md"
@@ -151,6 +272,11 @@ def _discover(harness_id: str, home: Path, project: Path, search_path: str) -> d
 
     agents, skills = directories(spec.agents), directories(spec.skills)
     default_model = redact_secrets(_default_model(config)) if config else None
+    discovered_agents = _scan(agents, skill=False)
+    for custom in load_custom_agents():
+        if custom.get("harness") == harness_id:
+            if not any(a["name"] == custom["name"] for a in discovered_agents):
+                discovered_agents.append(custom)
     return {
         "id": harness_id, "installed": binary is not None, "binary_path": binary,
         "config_path": str(config) if config else None,
@@ -158,7 +284,7 @@ def _discover(harness_id: str, home: Path, project: Path, search_path: str) -> d
         "available_models": _available_models(harness_id, home, default_model),
         "agent_dirs": list(map(str, agents)), "skill_dirs": list(map(str, skills)),
         "plugin_dirs": list(map(str, directories(spec.plugins))),
-        "agents": _scan(agents, skill=False), "skills": _scan(skills, skill=True),
+        "agents": discovered_agents, "skills": _scan(skills, skill=True),
     }
 
 
@@ -168,11 +294,17 @@ def discover_harnesses(
     home, project = home_dir or Path.home(), project_dir or Path.cwd()
     search_path = harness_search_path(home, path_env)
     rows = [_discover(key, home, project, search_path) for key in _CATALOG]
-    return {"harnesses": rows, "summary": {
-        "installed_harnesses": sum(row["installed"] for row in rows),
-        "total_agents": sum(len(row["agents"]) for row in rows),
-        "total_skills": sum(len(row["skills"]) for row in rows),
-    }}
+    custom_agents = load_custom_agents()
+    extra_llm_agents = [a for a in custom_agents if a.get("harness") in ("llm_local", "llm_cloud")]
+    return {
+        "harnesses": rows,
+        "custom_agents": custom_agents,
+        "summary": {
+            "installed_harnesses": sum(row["installed"] for row in rows),
+            "total_agents": sum(len(row["agents"]) for row in rows) + len(extra_llm_agents),
+            "total_skills": sum(len(row["skills"]) for row in rows),
+        },
+    }
 
 
 def resolve_harness_agent(

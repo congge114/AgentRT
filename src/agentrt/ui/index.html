@@ -176,7 +176,10 @@
       <div id="pane-simple" class="tab-pane">
         <div class="field-row">
           <div class="field">
-            <label for="simple-executor">1. 让谁来干活？</label>
+            <div class="label-with-action">
+              <label for="simple-executor">1. 让谁来干活？</label>
+              <button type="button" class="btn-ghost" id="btn-simple-add-agent">+ 添加已有 Agent</button>
+            </div>
             <select id="simple-executor"></select>
           </div>
           <div class="field">
@@ -342,12 +345,65 @@
     <form method="dialog" class="dialog-body">
       <div class="provider-head">
         <h1 id="harnesses-title">这台电脑上的 AI 助手</h1>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-rescan-harnesses">重新扫描</button>
+        <div class="inspector-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-open-add-agent">+ 添加已有 Agent</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-rescan-harnesses">重新扫描</button>
+        </div>
       </div>
       <p class="field-hint" id="harnesses-summary">正在扫描本机已安装的 Codex / Antigravity / Claude 等助手…</p>
       <div class="harness-list" id="harnesses-container"></div>
       <footer class="dialog-actions">
         <button type="submit" value="close" class="btn btn-primary" autofocus>关闭</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Native Modal: Add Existing Agent (Import .md or Custom Profile) -->
+  <dialog id="add-agent-dialog" closedby="any" aria-labelledby="add-agent-title">
+    <form method="dialog" class="dialog-body">
+      <h1 id="add-agent-title">添加电脑上已有的 Agent</h1>
+      <p class="field-hint">可直接导入电脑里的 <code>.md</code> Agent 文件（比如项目里的自定义 Agent），也可以把任意工具 + 模型 + 角色设定存成常用助手。</p>
+
+      <div class="field">
+        <div class="label-with-action">
+          <label for="agent-file-path">已有 Agent 文件路径（可选，支持 .md）</label>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-pick-agent-file">从电脑选择文件…</button>
+        </div>
+        <div class="inline-input-btn">
+          <input id="agent-file-path" type="text" placeholder="留空则手动填写，或粘贴 / 选取已有 .md 路径">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-load-agent-file">读取信息</button>
+        </div>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="agent-name">助手名称</label>
+          <input id="agent-name" type="text" placeholder="例如：前端审查专家" required>
+        </div>
+        <div class="field">
+          <label for="agent-harness">用哪个工具运行它？</label>
+          <select id="agent-harness"></select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="agent-model">默认模型（可选，留空跟随工具默认）</label>
+        <input id="agent-model" type="text" list="fork-models-list" placeholder="例如：gpt-6.3-astra / qwen2.5:7b / gpt-4o">
+      </div>
+
+      <div class="field">
+        <label for="agent-desc">一句话说明（可选）</label>
+        <input id="agent-desc" type="text" placeholder="例如：帮我检查代码逻辑漏洞与重复代码">
+      </div>
+
+      <div class="field">
+        <label for="agent-body">角色设定 / 系统提示词（如果已选 .md 文件可留空，会自动读取文件）</label>
+        <textarea id="agent-body" rows="4" placeholder="例如：你是一名资深工程师，请用简洁中文给出结论和修改建议…"></textarea>
+      </div>
+
+      <footer class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary">取消</button>
+        <button type="submit" value="add" class="btn btn-primary" autofocus>添加并保存</button>
       </footer>
     </form>
   </dialog>

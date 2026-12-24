@@ -413,9 +413,15 @@ class DurableEngine:
             info, agent = resolve_harness_agent(
                 node.harness, node.agent, project_dir=Path(workflow.sandbox.workspace_root).resolve()
             )
-            body = load_agent_body(Path(agent["path"])) if agent and node.harness != "claude" else None
+            body = None
+            if agent and node.harness != "claude":
+                if agent.get("path"):
+                    body = load_agent_body(Path(agent["path"]))
+                elif agent.get("prompt_body"):
+                    body = str(agent["prompt_body"])[:8000]
+            eff_model = node.model or (agent.get("model") if agent else None)
             cmd = build_harness_command(
-                node.harness, info["binary_path"], prompt, model=node.model,
+                node.harness, info["binary_path"], prompt, model=eff_model,
                 agent_name=node.agent, agent_body=body, extra_args=node.harness_args,
             )
             return _PreparedAttempt(
