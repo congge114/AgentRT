@@ -27,6 +27,7 @@ from .harnesses import (
     default_custom_agents_path,
     delete_custom_agent,
     discover_harnesses,
+    fetch_agy_models,
     inspect_agent_file,
     load_custom_agents,
 )
@@ -287,6 +288,10 @@ def create_app(db_path: str | Path) -> FastAPI:
     if ui_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(ui_dir)), name="assets")
 
+    # Warm Antigravity (agy) model list cache in background on desktop startup
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        _spawn_background(fetch_agy_models)
+
     @app.get("/")
     def index() -> FileResponse:
         return FileResponse(str(ui_dir / "index.html"))
@@ -365,6 +370,17 @@ def create_app(db_path: str | Path) -> FastAPI:
     def list_harnesses(project_dir: str | None = None) -> dict[str, Any]:
         proj = Path(project_dir).expanduser().resolve() if project_dir else workspace_root
         return discover_harnesses(project_dir=proj)
+
+    @app.get("/api/harnesses/{harness_id}/models")
+    def list_harness_models(harness_id: str, refresh: bool = False) -> dict[str, Any]:
+        if harness_id == "antigravity":
+            options = fetch_agy_models(force_refresh=refresh)
+            return {"harness": harness_id, "model_options": options}
+        report = discover_harnesses(project_dir=workspace_root)
+        entry = next((h for h in report["harnesses"] if h["id"] == harness_id), None)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Unknown harness '{harness_id}'")
+        return {"harness": harness_id, "model_options": entry.get("model_options", [])}
 
     @app.get("/api/agents/custom")
     def get_custom_agents() -> dict[str, Any]:

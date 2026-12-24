@@ -128,6 +128,21 @@ def test_codex_system_agents_and_skill_resolution(tmp_path):
     assert resolved_skill is not None and resolved_skill["scope"] == "skill"
 
 
+def test_parse_agy_models_output() -> None:
+    from agentrt.harnesses import parse_agy_models_output
+
+    raw = (
+        "Fetching available models...\n"
+        "gemini-4-neon-high\tGemini Neon (High)\n"
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+    )
+    opts = parse_agy_models_output(raw)
+    assert opts == [
+        {"id": "gemini-4-neon-high", "label": "Gemini Neon (High) (gemini-4-neon-high)"},
+        {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High) (claude-opus-5-5-high)"},
+    ]
+
+
 def test_cli_harnesses_command_outputs_json(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PATH", str(tmp_path / ".local/bin"))

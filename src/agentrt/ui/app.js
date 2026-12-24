@@ -232,6 +232,13 @@
     sel.innerHTML = "";
 
     const candidates = [];
+    const seen = new Set();
+    const addCandidate = (id, label) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      candidates.push({ id, label: label || id });
+    };
+
     let defaultLabel = "默认模型";
     const h = state.harnesses.find((item) => item.id === plat);
 
@@ -239,31 +246,30 @@
       const ag = (h.agents || []).find((a) => a.name === chosenAgent);
       const defModel = ag?.model || h.default_model || "";
       if (defModel) defaultLabel = `默认（${defModel}）`;
-      for (const m of h.available_models || []) candidates.push(m);
-      if (ag?.model && !candidates.includes(ag.model)) candidates.unshift(ag.model);
+      if (ag?.model) addCandidate(ag.model, ag.model);
+      for (const m of h.model_options || []) addCandidate(m.id, m.label);
+      for (const id of h.available_models || []) addCandidate(id, id);
     } else if (plat === "llm_local") {
       const ag = state.customAgents.find((a) => `custom_llm:${a.id}` === chosenAgent);
       const saved = ag?.model || state.providers?.local?.model;
       if (saved) {
         defaultLabel = `默认（${saved}）`;
-        candidates.push(saved);
+        addCandidate(saved, saved);
       }
-      for (const m of state.ollamaModels) {
-        if (!candidates.includes(m)) candidates.push(m);
-      }
+      for (const m of state.ollamaModels) addCandidate(m, m);
     } else {
       const ag = state.customAgents.find((a) => `custom_llm:${a.id}` === chosenAgent);
       const savedCloud = ag?.model || state.providers?.cloud?.model;
       const savedLocal = state.providers?.local?.model;
       if (savedCloud) {
         defaultLabel = `默认（${savedCloud}）`;
-        candidates.push(savedCloud);
+        addCandidate(savedCloud, savedCloud);
       } else if (savedLocal) {
         defaultLabel = `默认（${savedLocal}）`;
-        candidates.push(savedLocal);
+        addCandidate(savedLocal, savedLocal);
       }
       for (const m of [...state.ollamaModels, "gpt-4o-mini", "gpt-4o", "deepseek-chat", "claude-3-7-sonnet"]) {
-        if (!candidates.includes(m)) candidates.push(m);
+        addCandidate(m, m);
       }
     }
 
@@ -274,8 +280,8 @@
 
     for (const m of candidates) {
       const opt = document.createElement("option");
-      opt.value = m;
-      opt.textContent = m;
+      opt.value = m.id;
+      opt.textContent = m.label;
       sel.appendChild(opt);
     }
 
@@ -788,6 +794,29 @@
       const isCustom = $("simple-model-select").value === "__custom__";
       $("simple-custom-model-wrap").hidden = !isCustom;
       if (isCustom) $("simple-custom-model").focus();
+    });
+    $("btn-refresh-models").addEventListener("click", async () => {
+      const plat = state.selectedPlatform;
+      showToast("正在拉取最新可用模型列表…");
+      try {
+        if (plat === "llm_local") {
+          const res = await api("/api/providers/ollama");
+          state.ollamaModels = res.models || [];
+          populateSimpleModels();
+          showToast(`已刷新本地模型（${state.ollamaModels.length} 个）`);
+          return;
+        }
+        const h = state.harnesses.find((x) => x.id === plat);
+        if (h) {
+          const res = await api(`/api/harnesses/${encodeURIComponent(plat)}/models?refresh=true`);
+          h.model_options = res.model_options || [];
+          h.available_models = h.model_options.map((m) => m.id);
+          populateSimpleModels();
+          showToast(`已刷新 ${PLATFORM_NAMES[plat] || plat} 模型（${h.model_options.length} 个）`);
+        }
+      } catch (err) {
+        showToast(`刷新模型失败：${err.message}`);
+      }
     });
     $("btn-new-run").addEventListener("click", openNewRun);
     $("btn-empty-new").addEventListener("click", openNewRun);

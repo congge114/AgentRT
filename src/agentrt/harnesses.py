@@ -6,6 +6,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import time
 import tomllib
 import uuid
 from dataclasses import dataclass
@@ -69,8 +71,92 @@ def _default_model(config: Path) -> str | None:
         return None
 
 
-def _available_models(harness_id: str, home: Path, default_model: str | None) -> list[str]:
-    found: list[str] = []
+_AGY_CACHE_TTL_SEC = 3600
+
+
+def _agy_models_cache_path() -> Path:
+    return Path(os.environ.get("AGENTRT_AGY_MODELS_CACHE") or "~/.agentrt/agy_models_cache.json").expanduser()
+
+
+def parse_agy_models_output(text: str) -> list[dict[str, str]]:
+    """Parse tab-separated `<slug>\\t<Display Name>` lines from `agy models`."""
+    options: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for line in text.splitlines():
+        if "\t" not in line:
+            continue
+        slug, label = line.split("\t", 1)
+        slug, label = slug.strip(), label.strip()
+        if slug and label and slug not in seen:
+            seen.add(slug)
+            options.append({"id": slug, "label": f"{label} ({slug})"})
+    return options
+
+
+def fetch_agy_models(
+    binary_path: str | None = None,
+    *,
+    cache_path: Path | None = None,
+    force_refresh: bool = False,
+    timeout_sec: float = 12.0,
+) -> list[dict[str, str]]:
+    """Return cached or freshly fetched `agy models` options."""
+    target_cache = cache_path or _agy_models_cache_path()
+    if not force_refresh and target_cache.is_file():
+        try:
+            cached = json.loads(target_cache.read_text(encoding="utf-8"))
+            if (
+                isinstance(cached, dict)
+                and isinstance(cached.get("models"), list)
+                and cached["models"]
+                and (time.time() - float(cached.get("fetched_at", 0))) < _AGY_CACHE_TTL_SEC
+            ):
+                return cached["models"]
+        except (OSError, ValueError):
+            pass
+
+    exe = binary_path or shutil.which("agy", path=harness_search_path(Path.home(), None))
+    if not exe or (os.environ.get("PYTEST_CURRENT_TEST") and not force_refresh):
+        return []
+    try:
+        proc = subprocess.run(
+            [exe, "models"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    options = parse_agy_models_output(proc.stdout)
+    if options:
+        try:
+            target_cache.parent.mkdir(parents=True, exist_ok=True)
+            target_cache.write_text(
+                json.dumps({"fetched_at": time.time(), "models": options}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+    return options
+
+
+def _available_model_options(
+    harness_id: str, home: Path, default_model: str | None
+) -> list[dict[str, str]]:
+    options: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(slug: str, label: str | None = None) -> None:
+        s = slug.strip()
+        if not s or s in seen:
+            return
+        seen.add(s)
+        display = label.strip() if label and label.strip() else s
+        text = f"{display} ({s})" if display != s and f"({s})" not in display else display
+        options.append({"id": s, "label": text})
+
     if harness_id == "codex":
         cache = home / ".codex" / "models_cache.json"
         if not cache.is_symlink() and cache.is_file():
@@ -81,14 +167,24 @@ def _available_models(harness_id: str, home: Path, default_model: str | None) ->
                         isinstance(item, dict)
                         and item.get("visibility", "list") != "hide"
                         and isinstance(item.get("slug"), str)
-                        and item["slug"].strip()
                     ):
-                        found.append(item["slug"].strip())
+                        _add(item["slug"], item.get("display_name") if isinstance(item.get("display_name"), str) else None)
             except (OSError, ValueError):
                 pass
-    if default_model and default_model not in found:
-        found.insert(0, default_model)
-    return list(dict.fromkeys(redact_secrets(found)))
+    elif harness_id == "antigravity" and not os.environ.get("PYTEST_CURRENT_TEST"):
+        cache = _agy_models_cache_path()
+        if not cache.is_symlink() and cache.is_file():
+            try:
+                data = json.loads(cache.read_text(encoding="utf-8", errors="replace"))
+                for item in data.get("models", []):
+                    if isinstance(item, dict) and isinstance(item.get("id"), str):
+                        _add(item["id"], item.get("label") if isinstance(item.get("label"), str) else None)
+            except (OSError, ValueError):
+                pass
+
+    if default_model and default_model not in seen:
+        options.insert(0, {"id": default_model, "label": default_model})
+    return redact_secrets(options)
 
 
 def _markdown(path: Path) -> tuple[dict[str, Any], str]:
@@ -324,11 +420,13 @@ def _discover(harness_id: str, home: Path, project: Path, search_path: str) -> d
         if custom.get("harness") == harness_id:
             if not any(a["name"] == custom["name"] for a in discovered_agents):
                 discovered_agents.append(custom)
+    model_options = _available_model_options(harness_id, home, default_model)
     return {
         "id": harness_id, "installed": binary is not None, "binary_path": binary,
         "config_path": str(config) if config else None,
         "default_model": default_model,
-        "available_models": _available_models(harness_id, home, default_model),
+        "available_models": [m["id"] for m in model_options],
+        "model_options": model_options,
         "agent_dirs": list(map(str, agents)), "skill_dirs": list(map(str, skills)),
         "plugin_dirs": list(map(str, directories(spec.plugins))),
         "agents": discovered_agents, "skills": _scan(skills, skill=True),
