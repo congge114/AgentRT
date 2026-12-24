@@ -8,24 +8,51 @@
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
+  <svg width="0" height="0" aria-hidden="true" hidden>
+    <symbol id="ic-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m10.5 7.5-4 9m7-9 4 9"/><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/></symbol>
+    <symbol id="ic-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="ic-panel-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></symbol>
+    <symbol id="ic-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></symbol>
+    <symbol id="ic-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 6.74 3.03L21 9m0-6v6h-6m6 3a9 9 0 0 1-9 9 9 9 0 0 1-6.74-3.03L3 15m0 6v-6h6"/></symbol>
+    <symbol id="ic-bot" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4H8M2 14h2m16 0h2M9 13v2m6-2v2"/></symbol>
+    <symbol id="ic-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 4h-7M10 4H3m18 8h-9m-4 0H3m18 8h-5m-4 0H3M14 2v4m-6 4v4m8 4v4"/></symbol>
+    <symbol id="ic-more" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="ic-network" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/><path d="M12 8v4m-7 4v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/></symbol>
+    <symbol id="ic-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-8 9-4.5-1.5-8-4-8-9V5c3 0 6-1 8-3 2 2 5 3 8 3z"/></symbol>
+    <symbol id="ic-rotate-ccw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8m0-5v5h5"/></symbol>
+    <symbol id="ic-square" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/></symbol>
+    <symbol id="ic-play" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5a2 2 0 0 1 3-1.73l12 7a2 2 0 0 1 0 3.46l-12 7A2 2 0 0 1 5 19z"/></symbol>
+    <symbol id="ic-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="14" height="14" rx="2"/><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2"/></symbol>
+    <symbol id="ic-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="ic-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2m4 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m5 4v8m4-8v8"/></symbol>
+    <symbol id="ic-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2Z"/></symbol>
+    <symbol id="ic-terminal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m4 17 6-6-6-6m8 14h8"/></symbol>
+    <symbol id="ic-git-branch" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v12m12-6a9 9 0 0 1-9 9"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/></symbol>
+    <symbol id="ic-list" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+    <symbol id="ic-file-text" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M8 9h2m-2 4h8m-8 4h8"/></symbol>
+    <symbol id="ic-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="ic-bookmark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2Z"/></symbol>
+    <symbol id="ic-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="5"/><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/></symbol>
+    <symbol id="ic-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v4m0 4h.01"/></symbol>
+  </svg>
   <div class="app-shell">
     <button type="button" class="btn-ghost" id="btn-toggle-sidebar" aria-controls="sidebar" aria-expanded="true" aria-label="切换侧栏" title="切换侧栏 ⌘\">
-      <svg width="19" height="16" viewBox="0 0 19 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-        <rect x="1" y="1" width="17" height="14" rx="3"/><path d="M7 1v14"/>
-      </svg>
+      <svg class="icon" aria-hidden="true"><use href="#ic-panel-left"/></svg>
     </button>
     <aside class="sidebar" id="sidebar" aria-label="任务导航">
       <header class="brand">
-        <div class="brand-mark" aria-hidden="true">A</div>
-        <div>
-          <div class="brand-title">AgentRT</div>
-          <div class="brand-sub" id="version-label">多 Agent 调度台</div>
-        </div>
+        <div class="brand-mark" aria-hidden="true"><svg class="icon" aria-hidden="true"><use href="#ic-logo"/></svg></div>
+        <span class="brand-title">AgentRT</span>
+        <span class="brand-sub" id="version-label" hidden></span>
       </header>
 
       <div class="sidebar-actions">
-        <button type="button" class="btn btn-primary" id="btn-new-run">+ 发起新任务</button>
-        <input type="search" id="run-search" placeholder="搜索任务… ⌘K" aria-label="搜索任务" autocomplete="off">
+        <button type="button" class="btn btn-primary" id="btn-new-run"><svg class="icon" aria-hidden="true"><use href="#ic-plus"/></svg>发起新任务<kbd class="kbd">⌘N</kbd></button>
+        <div class="search-field">
+          <svg class="icon" aria-hidden="true"><use href="#ic-search"/></svg>
+          <input type="search" id="run-search" placeholder="搜索任务…" aria-label="搜索任务" autocomplete="off">
+          <kbd class="kbd">⌘K</kbd>
+        </div>
         <div id="run-filter-bar" role="group" aria-label="筛选任务状态">
           <button type="button" data-status="" aria-pressed="true">全部</button>
           <button type="button" data-status="waiting_approval" aria-pressed="false">待确认</button>
@@ -36,15 +63,15 @@
       </div>
       <div class="sidebar-section-head">
         <span>任务记录</span>
-        <button type="button" class="btn-ghost" id="btn-refresh" aria-label="刷新列表">刷新</button>
+        <button type="button" class="btn-ghost" id="btn-refresh" aria-label="刷新列表" title="刷新列表"><svg class="icon" aria-hidden="true"><use href="#ic-refresh"/></svg></button>
       </div>
       <ul class="run-list" id="run-list" aria-label="历史任务列表"></ul>
       <footer class="sidebar-footer">
-        <button type="button" class="btn-ghost" id="btn-harnesses">本机助手</button>
-        <button type="button" class="btn-ghost" id="btn-providers">模型设置</button>
-        <button type="button" class="btn-ghost" popovertarget="more-tools-menu" aria-label="更多工具">•••</button>
+        <button type="button" class="btn-ghost" id="btn-harnesses"><svg class="icon" aria-hidden="true"><use href="#ic-bot"/></svg><span id="harnesses-label">本机助手</span></button>
+        <button type="button" class="btn-ghost" id="btn-providers"><svg class="icon" aria-hidden="true"><use href="#ic-sliders"/></svg>模型设置</button>
+        <button type="button" class="btn-ghost" popovertarget="more-tools-menu" aria-label="更多工具"><svg class="icon" aria-hidden="true"><use href="#ic-more"/></svg></button>
         <div popover id="more-tools-menu">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-sigkill-demo">演示：崩溃后接着跑</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-sigkill-demo"><svg class="icon" aria-hidden="true"><use href="#ic-rotate-ccw"/></svg>演示：崩溃后接着跑</button>
           <div class="db-label">本地存档位置</div>
           <div class="db-path" id="db-path">加载中…</div>
         </div>
@@ -56,23 +83,23 @@
 
       <section class="empty-state" id="empty-state">
         <h2>开始一项新任务</h2>
-        <p class="empty-lead">选择助手，写下目标。在流程图中查看进度，任务完成后可直接阅读和复制最终结果。</p>
+        <p class="empty-lead">写下目标，选择助手，随时在流程图中查看执行进度。</p>
 
         <div class="starter-grid">
           <button type="button" class="starter-card" id="btn-empty-new">
-            <span class="starter-icon" aria-hidden="true">✨</span>
-            <strong>一句话调多 Agent 团队干活</strong>
-            <span>自动把目标拆成多路任务，并行派给 agy / Codex 多个助手再汇总</span>
+            <span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#ic-network"/></svg></span>
+            <strong>多 Agent 协作</strong>
+            <span>让多个助手并行处理子任务，最后汇总成一份结果。</span>
           </button>
           <button type="button" class="starter-card" id="btn-empty-hitl">
-            <span class="starter-icon" aria-hidden="true">🛡️</span>
-            <strong>试试「先确认再执行」</strong>
-            <span>在指定步骤暂停，查看操作内容后决定是否继续</span>
+            <span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#ic-shield"/></svg></span>
+            <strong>先确认再执行</strong>
+            <span>在指定步骤暂停，查看操作内容后决定是否继续。</span>
           </button>
           <button type="button" class="starter-card" id="btn-empty-sigkill">
-            <span class="starter-icon" aria-hidden="true">🔄</span>
-            <strong>试试「崩溃后接着跑」</strong>
-            <span>模拟程序突然被强杀，一键从断点续跑不重来</span>
+            <span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#ic-rotate-ccw"/></svg></span>
+            <strong>从断点恢复</strong>
+            <span>模拟程序意外中断，体验从最近的断点继续执行。</span>
           </button>
         </div>
       </section>
@@ -81,18 +108,18 @@
         <header class="detail-header">
           <div class="detail-title-group">
             <div class="detail-eyebrow">
-              <span class="badge" id="detail-status">运行中</span>
+              <span class="badge" id="detail-status"><span class="status-dot" aria-hidden="true"></span>运行中</span>
               <span class="badge sse-badge" id="sse-badge" hidden>实时同步中</span>
-              <button type="button" class="btn-ghost" id="btn-copy-run-id">复制 ID</button>
+              <button type="button" class="btn-ghost" id="btn-copy-run-id"><svg class="icon" aria-hidden="true"><use href="#ic-copy"/></svg>复制 ID</button>
             </div>
             <h2 id="detail-workflow-name"></h2>
           </div>
 
           <div class="detail-actions">
-            <button type="button" class="btn btn-secondary" id="btn-stop" hidden>停止任务</button>
-            <button type="button" class="btn btn-primary" id="btn-retry-workers" hidden>重试失败子任务</button>
-            <button type="button" class="btn btn-primary" id="btn-resume" hidden>从断点继续跑</button>
-            <button type="button" class="btn btn-warning" id="btn-open-approval" hidden>去确认这一步</button>
+            <button type="button" class="btn btn-danger" id="btn-stop" hidden><svg class="icon" aria-hidden="true"><use href="#ic-square"/></svg>停止</button>
+            <button type="button" class="btn btn-primary" id="btn-retry-workers" hidden><svg class="icon" aria-hidden="true"><use href="#ic-rotate-ccw"/></svg>重试失败子任务</button>
+            <button type="button" class="btn btn-primary" id="btn-resume" hidden><svg class="icon" aria-hidden="true"><use href="#ic-play"/></svg>从断点继续跑</button>
+            <button type="button" class="btn btn-warning" id="btn-open-approval" hidden><svg class="icon" aria-hidden="true"><use href="#ic-shield"/></svg>去确认这一步</button>
           </div>
         </header>
 
@@ -107,14 +134,14 @@
         </div>
 
         <nav class="view-tabs" role="tablist" aria-label="任务详情">
-          <button type="button" id="vtab-result" role="tab" aria-selected="true" aria-controls="vpane-result">最终结果</button>
-          <button type="button" id="vtab-dag" role="tab" aria-selected="false" aria-controls="vpane-dag" tabindex="-1">流程图</button>
-          <button type="button" id="vtab-timeline" role="tab" aria-selected="false" aria-controls="vpane-timeline" tabindex="-1">执行记录</button>
+          <button type="button" id="vtab-result" role="tab" aria-selected="true" aria-controls="vpane-result"><svg class="icon" aria-hidden="true"><use href="#ic-file-text"/></svg>最终结果</button>
+          <button type="button" id="vtab-dag" role="tab" aria-selected="false" aria-controls="vpane-dag" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#ic-git-branch"/></svg>流程图</button>
+          <button type="button" id="vtab-timeline" role="tab" aria-selected="false" aria-controls="vpane-timeline" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#ic-list"/></svg>执行记录</button>
         </nav>
         <section class="panel" id="vpane-result" role="tabpanel" aria-labelledby="vtab-result" tabindex="0" hidden>
           <div class="panel-header">
             <h3>最终结果</h3>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-result">复制全文</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-result"><svg class="icon" aria-hidden="true"><use href="#ic-copy"/></svg>复制全文</button>
           </div>
           <div id="result-failure" class="guide-banner" hidden></div>
           <article class="markdown-body" id="result-markdown"></article>
@@ -138,7 +165,7 @@
             <div class="panel-header">
               <h3 id="inspector-title">步骤结果</h3>
               <div class="inspector-actions">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-fork-node" hidden>修改并重跑 (Fork)</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-fork-node" hidden><svg class="icon" aria-hidden="true"><use href="#ic-git-branch"/></svg>修改并重跑 (Fork)</button>
                 <button type="button" class="btn-ghost" id="btn-close-inspector">收起</button>
               </div>
             </div>
@@ -176,8 +203,8 @@
         </section>
 
         <details id="live-console" class="panel">
-          <summary>实时输出 <span class="badge" id="live-step">—</span>
-            <button type="button" class="btn-ghost" id="btn-copy-log">复制日志</button>
+          <summary><svg class="icon" aria-hidden="true"><use href="#ic-terminal"/></svg>实时输出 <span class="badge" id="live-step">—</span>
+            <button type="button" class="btn-ghost" id="btn-copy-log"><svg class="icon" aria-hidden="true"><use href="#ic-copy"/></svg>复制日志</button>
           </summary>
           <pre id="live-log-body" tabindex="0"></pre>
         </details>
@@ -189,7 +216,10 @@
   <dialog id="new-run-dialog" closedby="any" aria-labelledby="new-run-title">
     <form method="dialog" class="dialog-body" id="new-run-form">
       <div class="provider-head">
-        <h1 id="new-run-title">发起新任务</h1>
+        <header class="dialog-heading">
+          <h1 id="new-run-title">发起新任务</h1>
+          <button type="submit" class="btn-ghost dialog-close" value="cancel" aria-label="关闭" formnovalidate><svg class="icon" aria-hidden="true"><use href="#ic-x"/></svg></button>
+        </header>
         <div class="mode-tabs" role="tablist" aria-label="创建模式">
           <button type="button" class="tab-btn active" id="tab-simple" role="tab" aria-selected="true">简单模式</button>
           <button type="button" class="tab-btn" id="tab-preset" role="tab" aria-selected="false">演示模板</button>
@@ -201,17 +231,17 @@
       <div id="pane-simple" class="tab-pane">
         <div class="dispatch-mode-bar" role="radiogroup" aria-label="协作方式">
           <button type="button" class="dispatch-pill active" id="mode-auto-team" role="radio" aria-checked="true">
-            ✨ 自动多 Agent 协作（推荐）
+            <svg class="icon" aria-hidden="true"><use href="#ic-network"/></svg>自动多 Agent 协作
           </button>
           <button type="button" class="dispatch-pill" id="mode-single" role="radio" aria-checked="false">
-            单 Agent 执行
+            <svg class="icon" aria-hidden="true"><use href="#ic-user"/></svg>单 Agent 执行
           </button>
         </div>
 
         <div class="field">
           <div class="label-with-action">
             <label id="simple-platform-label">1. 选择主控规划平台（由它拆任务与汇总）</label>
-            <button type="button" class="btn-ghost" id="btn-simple-add-agent">+ 添加已有 Agent</button>
+            <button type="button" class="btn-ghost" id="btn-simple-add-agent"><svg class="icon" aria-hidden="true"><use href="#ic-plus"/></svg>添加已有 Agent</button>
           </div>
           <div class="platform-pills" id="simple-platform-pills" role="radiogroup" aria-label="选择运行平台"></div>
         </div>
@@ -223,7 +253,7 @@
           <div class="field" id="simple-model-field">
             <div class="label-with-action">
               <label for="simple-model-select" id="simple-model-label">2. 选择主控模型（可自选或手填）</label>
-              <button type="button" class="btn-ghost" id="btn-refresh-models">刷新模型</button>
+              <button type="button" class="btn-ghost" id="btn-refresh-models"><svg class="icon" aria-hidden="true"><use href="#ic-refresh"/></svg>刷新模型</button>
             </div>
             <select id="simple-model-select"></select>
           </div>
@@ -245,7 +275,7 @@
         <div class="field" id="simple-team-roster-wrap">
           <div class="label-with-action">
             <label>3. 参与分工的 Agent 团队</label>
-            <button type="button" class="btn-ghost" id="btn-save-team-preset">保存团队预设</button>
+            <button type="button" class="btn-ghost" id="btn-save-team-preset"><svg class="icon" aria-hidden="true"><use href="#ic-bookmark"/></svg>保存团队预设</button>
           </div>
           <div class="inline-input-btn" id="preset-name-row" hidden>
             <input type="text" id="team-preset-name" placeholder="团队预设名称" aria-label="团队预设名称">
@@ -264,7 +294,7 @@
           <label for="simple-workspace" id="simple-workspace-label">5. 在哪个文件夹里工作？</label>
           <div class="inline-input-btn">
             <input id="simple-workspace" type="text">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-pick-workspace">选择文件夹…</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-pick-workspace"><svg class="icon" aria-hidden="true"><use href="#ic-folder"/></svg>选择文件夹…</button>
           </div>
         </div>
         <div class="check-row">
@@ -317,7 +347,10 @@
   <!-- Native Modal: Human Confirmation (HITL) -->
   <dialog id="approval-dialog" closedby="closerequest" aria-labelledby="approval-title">
     <form method="dialog" class="dialog-body">
-      <h1 id="approval-title">这一步需要你确认</h1>
+      <header class="dialog-heading">
+        <h1 id="approval-title">这一步需要你确认</h1>
+        <button type="submit" class="btn-ghost dialog-close" value="cancel" aria-label="关闭" formnovalidate><svg class="icon" aria-hidden="true"><use href="#ic-x"/></svg></button>
+      </header>
       <p class="approval-meta">暂停在步骤：<code id="approval-node"></code></p>
       <div id="approval-meta-tags"></div>
       <div class="approval-summary" id="approval-summary"></div>
@@ -336,8 +369,11 @@
   <!-- Native Modal: Fork & Re-run from a Step -->
   <dialog id="fork-dialog" closedby="any" aria-labelledby="fork-title">
     <form method="dialog" class="dialog-body">
-      <h1 id="fork-title">修改这一步，从这里重新跑</h1>
-      <p class="approval-meta">原任务：<code id="fork-source-run"></code> · 起点步骤：<code id="fork-node-id"></code></p>
+      <header class="dialog-heading">
+        <h1 id="fork-title">修改这一步，从这里重新跑</h1>
+        <button type="submit" class="btn-ghost dialog-close" value="cancel" aria-label="关闭" formnovalidate><svg class="icon" aria-hidden="true"><use href="#ic-x"/></svg></button>
+      </header>
+      <p class="approval-meta">原任务：<code id="fork-source-run"></code> / 起点步骤：<code id="fork-node-id"></code></p>
       <p class="field-hint">这一步之前已经完成的结果会自动复用，不会重复花钱或重跑。</p>
       <div class="field" id="fork-model-wrap" hidden>
         <label for="fork-model">切换这一步使用的模型（留空沿用原模型）</label>
@@ -362,7 +398,10 @@
   <!-- Native Modal: Global Model Providers & Ollama Discovery -->
   <dialog id="providers-dialog" closedby="any" aria-labelledby="providers-title">
     <form method="dialog" class="dialog-body">
-      <h1 id="providers-title">模型设置（本地 Ollama / 云端）</h1>
+      <header class="dialog-heading">
+        <h1 id="providers-title">模型设置（本地 Ollama / 云端）</h1>
+        <button type="submit" class="btn-ghost dialog-close" value="cancel" aria-label="关闭" formnovalidate><svg class="icon" aria-hidden="true"><use href="#ic-x"/></svg></button>
+      </header>
       <p class="field-hint">只需配一次，保存到 <code id="providers-config-path">~/.agentrt/providers.yaml</code>，之后所有任务都能直接用。</p>
 
       <div class="provider-section">
@@ -413,10 +452,13 @@
   <dialog id="harnesses-dialog" closedby="any" aria-labelledby="harnesses-title">
     <form method="dialog" class="dialog-body">
       <div class="provider-head">
-        <h1 id="harnesses-title">这台电脑上的 AI 助手</h1>
+        <header class="dialog-heading">
+          <h1 id="harnesses-title">这台电脑上的 AI 助手</h1>
+          <button type="submit" class="btn-ghost dialog-close" value="close" aria-label="关闭" formnovalidate><svg class="icon" aria-hidden="true"><use href="#ic-x"/></svg></button>
+        </header>
         <div class="inspector-actions">
-          <button type="button" class="btn btn-primary btn-sm" id="btn-open-add-agent">+ 添加已有 Agent</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-rescan-harnesses">重新扫描</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-open-add-agent"><svg class="icon" aria-hidden="true"><use href="#ic-plus"/></svg>添加已有 Agent</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-rescan-harnesses"><svg class="icon" aria-hidden="true"><use href="#ic-refresh"/></svg>重新扫描</button>
         </div>
       </div>
       <p class="field-hint" id="harnesses-summary">正在扫描本机已安装的 Codex / Antigravity / Claude 等助手…</p>
@@ -430,7 +472,10 @@
   <!-- Native Modal: Add Existing Agent (Import .md or Custom Profile) -->
   <dialog id="add-agent-dialog" closedby="any" aria-labelledby="add-agent-title">
     <form method="dialog" class="dialog-body">
-      <h1 id="add-agent-title">添加电脑上已有的 Agent</h1>
+      <header class="dialog-heading">
+        <h1 id="add-agent-title">添加电脑上已有的 Agent</h1>
+        <button type="submit" class="btn-ghost dialog-close" value="cancel" aria-label="关闭" formnovalidate><svg class="icon" aria-hidden="true"><use href="#ic-x"/></svg></button>
+      </header>
       <p class="field-hint">可直接从本机 <strong>agy / codex</strong> 里选一个已有 Agent 收藏或绑定模型，也可以导入任意 <code>.md</code> 文件。</p>
 
       <div class="field">
@@ -441,7 +486,7 @@
       <div class="field">
         <div class="label-with-action">
           <label for="agent-file-path">已有 Agent 文件路径（可选，支持 .md）</label>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-pick-agent-file">从电脑选择文件…</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-pick-agent-file"><svg class="icon" aria-hidden="true"><use href="#ic-folder"/></svg>从电脑选择文件…</button>
         </div>
         <div class="inline-input-btn">
           <input id="agent-file-path" type="text" placeholder="留空则手动填写，或粘贴 / 选取已有 .md 路径">

@@ -71,15 +71,16 @@
     return data;
   }
 
-  function showToast(msg) {
+  function showToast(msg, icon, duration = 4500) {
     const el = $("toast");
     const dialogs = document.querySelectorAll("dialog[open]");
     const host = dialogs[dialogs.length - 1] || $("workspace");
     if (el.parentElement !== host) host.append(el);
     el.textContent = msg;
+    if (icon) el.prepend(iconSvg(icon));
     el.hidden = false;
     clearTimeout(el._timer);
-    el._timer = setTimeout(() => { el.hidden = true; }, 4500);
+    el._timer = setTimeout(() => { el.hidden = true; }, duration);
   }
 
   function escapeHtml(value) {
@@ -96,6 +97,25 @@
     if (text != null) el.textContent = text;
     if (className) el.className = className;
     return el;
+  }
+
+  function iconSvg(id, cls = "icon") {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    const use = document.createElementNS(ns, "use");
+    svg.setAttribute("class", cls);
+    svg.setAttribute("aria-hidden", "true");
+    use.setAttribute("href", `#ic-${id}`);
+    svg.append(use);
+    return svg;
+  }
+
+  function iconButton(id, label, handler) {
+    const button = actionButton(null, handler);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.append(iconSvg(id));
+    return button;
   }
 
   function actionButton(label, handler, className = "btn-ghost") {
@@ -123,7 +143,7 @@
         input.remove();
       }
     }
-    showToast("已复制");
+    showToast("已复制", "check", 1600);
   }
 
   function appendInline(parent, text) {
@@ -162,7 +182,7 @@
         const code = body.join("\n");
         const block = element("div", null, "md-code");
         const header = element("div", null, "md-code-header");
-        header.append(element("span", line.slice(3).trim() || "代码"), actionButton("复制", () => copyText(code)));
+        header.append(element("span", line.slice(3).trim() || "代码"), iconButton("copy", "复制代码", () => copyText(code)));
         const pre = element("pre");
         pre.append(element("code", code));
         block.append(header, pre);
@@ -328,7 +348,7 @@
         const grp = document.createElement("optgroup");
         grp.label = `${plat === "antigravity" ? "agy" : plat} 专职 Agent (${h.agents.length})`;
         for (const ag of h.agents) {
-          const tag = ag.scope === "custom" ? " · 手动添加" : ag.scope === "system" ? " · 内置" : "";
+          const tag = ag.scope === "custom" ? " / 手动添加" : ag.scope === "system" ? " / 内置" : "";
           addOption(grp, ag.name, `${ag.name}${tag}`);
         }
         sel.appendChild(grp);
@@ -425,7 +445,7 @@
 
     const customOpt = document.createElement("option");
     customOpt.value = "__custom__";
-    customOpt.textContent = "✏️ 自定义输入模型名…";
+    customOpt.textContent = "自定义输入模型名…";
     sel.appendChild(customOpt);
 
     $("simple-custom-model-wrap").hidden = true;
@@ -488,7 +508,7 @@
       const platShort = h.id === "antigravity" ? "agy" : h.id;
       pushWorker(
         `${h.id}::__default__`,
-        `${platShort} · 主 Agent`,
+        `${platShort} / 主 Agent`,
         { harness: h.id, description: `${PLATFORM_NAMES[h.id] || h.id} 通用执行助手` },
         true
       );
@@ -498,7 +518,7 @@
           ["review-agent", "badtest-auditor", "vibecraft-reviewer"].includes(ag.name);
         pushWorker(
           `${h.id}::${ag.name}`,
-          `${platShort} · ${ag.name}`,
+          `${platShort} / ${ag.name}`,
           {
             harness: h.id,
             agent: ag.name,
@@ -589,7 +609,7 @@
     const presets = Array.isArray(data) ? data : data.presets || data.team_presets || [];
     for (const preset of presets) {
       const group = element("span", null, "preset-chip");
-      const remove = actionButton("×", async () => {
+      const remove = iconButton("x", `删除预设 ${preset.name}`, async () => {
         if (!confirm(`删除团队预设「${preset.name}」？`)) return;
         try {
           await api(`/api/team-presets/${encodeURIComponent(preset.id)}`, { method: "DELETE" });
@@ -598,7 +618,6 @@
           showToast(err.message);
         }
       });
-      remove.setAttribute("aria-label", `删除预设 ${preset.name}`);
       group.append(actionButton(preset.name, () => applyTeamPreset(preset)), remove);
       bar.append(group);
     }
@@ -780,12 +799,16 @@
         const button = actionButton("", () => selectRun(run.id), "run-select");
         button.setAttribute("aria-current", String(active));
         const top = element("span", null, "run-item-top");
-        top.append(element("span", run.workflow_name, "run-item-name"),
-          element("span", labelStatus(run.status), `badge ${run.status}`));
-        const meta = [relativeTime(date), run.current_node_id].filter(Boolean).join(" · ");
+        const dot = element("span", null, `status-dot ${run.status}`);
+        dot.title = labelStatus(run.status);
+        dot.setAttribute("role", "img");
+        dot.setAttribute("aria-label", dot.title);
+        top.append(dot, element("span", run.workflow_name, "run-item-name"));
+        const meta = [relativeTime(date), run.current_node_id].filter(Boolean).join(" / ");
         button.append(top, element("span", meta, "run-item-meta"));
         const actions = element("span", null, "run-actions");
-        actions.append(actionButton("复制 ID", () => copyText(run.id)), actionButton("删除", () => deleteRun(run)));
+        actions.append(iconButton("copy", "复制任务 ID", () => copyText(run.id)),
+          iconButton("trash", "删除任务", () => deleteRun(run)));
         item.append(button, actions);
         fragment.append(item);
       }
@@ -909,18 +932,20 @@
       columns.get(lvl).push(id);
     }
 
-    const boxW = 166;
-    const boxH = 56;
+    const boxW = 188;
+    const boxH = 60;
     const gapX = 54;
     const gapY = 20;
     const pad = 16;
     const pos = new Map();
     let maxX = 0;
     let maxY = 0;
+    const rows = Math.max(...Array.from(columns.values(), column => column.length));
     [...columns.keys()].sort((a, b) => a - b).forEach((lvl, colIdx) => {
+      const offset = (rows - columns.get(lvl).length) / 2;
       columns.get(lvl).forEach((id, rowIdx) => {
         const x = pad + colIdx * (boxW + gapX);
-        const y = pad + rowIdx * (boxH + gapY);
+        const y = pad + (rowIdx + offset) * (boxH + gapY);
         pos.set(id, { x, y });
         maxX = Math.max(maxX, x + boxW + pad);
         maxY = Math.max(maxY, y + boxH + pad);
@@ -932,16 +957,22 @@
     if (state.graphKey === graphKey) return;
     state.graphKey = graphKey;
     const focusedNode = stage.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null;
-    const strokeColors = {
+    const dotColors = {
       succeeded: "var(--ok)",
-      running: "var(--accent)",
+      running: "var(--info)",
       waiting_approval: "var(--warn)",
       interrupted: "var(--warn)",
       failed: "var(--danger)",
       rolled_back: "var(--danger)",
-      pending: "var(--border)",
+      rolling_back: "var(--warn)",
     };
 
+    const defs = `<defs>
+      <marker id="dag-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0 0 8 4 0 8Z" fill="var(--text-muted)"/>
+      </marker>
+      <clipPath id="dag-label"><rect x="26" y="6" width="${boxW - 36}" height="48"/></clipPath>
+    </defs>`;
     const edgeSvg = edges
       .filter((e) => pos.has(e.from) && pos.has(e.to))
       .map((e) => {
@@ -949,10 +980,10 @@
         const b = pos.get(e.to);
         const x1 = a.x + boxW;
         const y1 = a.y + boxH / 2;
-        const x2 = b.x;
+        const x2 = b.x - 4;
         const y2 = b.y + boxH / 2;
         const mx = (x1 + x2) / 2;
-        return `<path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="var(--text-secondary)" stroke-opacity="0.45" stroke-width="1.6" />`;
+        return `<path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="var(--text-muted)" stroke-opacity=".65" stroke-width="1.25" marker-end="url(#dag-arrow)"/>`;
       })
       .join("");
 
@@ -960,19 +991,26 @@
       .map((id) => {
         const p = pos.get(id);
         const st = statusMap[id] || "pending";
-        const stroke = strokeColors[st] || "var(--border)";
+        const color = Object.hasOwn(dotColors, st) ? dotColors[st] : "var(--text-muted)";
+        const title = displayLabels[id] || id;
+        const shortTitle = title.length > 19 ? title.slice(0, 18) + "…" : title;
         const typeLabel = labelType(nodes[id].type || "node");
         return `
           <g class="dag-node${st === "running" ? " is-running" : ""}" role="button" tabindex="0" data-node-id="${escapeHtml(id)}" transform="translate(${p.x},${p.y})">
-            <rect width="${boxW}" height="${boxH}" rx="10" fill="var(--bg-elevated)" stroke="${stroke}" stroke-width="1.8" />
-            <text x="12" y="23" fill="var(--text-primary)" font-size="12" font-weight="600">${escapeHtml((displayLabels[id] || id).slice(0, 19))}</text>
-            <text x="12" y="41" fill="var(--text-secondary)" font-size="11">${escapeHtml(typeLabel)} · ${escapeHtml(labelStatus(st))}</text>
+            <title>${escapeHtml(title)} / ${escapeHtml(labelStatus(st))}</title>
+            <rect width="${boxW}" height="${boxH}" rx="8" fill="var(--bg-surface)" stroke="var(--border-strong)"/>
+            ${st === "running" ? '<circle class="dag-halo" cx="14" cy="21" r="7" fill="var(--info)"/>' : ""}
+            <circle cx="14" cy="21" r="3.5" fill="${color}"/>
+            <g clip-path="url(#dag-label)">
+              <text x="26" y="25" fill="var(--text-primary)" font-size="13" font-weight="600">${escapeHtml(shortTitle)}</text>
+              <text x="26" y="44" fill="var(--text-secondary)" font-size="11">${escapeHtml(typeLabel)} / ${escapeHtml(labelStatus(st))}</text>
+            </g>
           </g>
         `;
       })
       .join("");
 
-    stage.innerHTML = `<svg width="${Math.max(maxX, 420)}" height="${Math.max(maxY, 96)}" role="group" aria-label="任务流程图">${edgeSvg}${nodeSvg}</svg>`;
+    stage.innerHTML = `<svg width="${maxX}" height="${maxY}" role="group" aria-label="任务流程图">${defs}${edgeSvg}${nodeSvg}</svg>`;
     stage.querySelectorAll(".dag-node").forEach((el) => {
       if (focusedNode === el.dataset.nodeId) el.focus({ preventScroll: true });
       el.addEventListener("click", () => inspectNode(el.dataset.nodeId));
@@ -996,7 +1034,7 @@
       if (out.strategy && Array.isArray(out.subtasks)) {
         const lines = [`规划策略：${out.strategy}`, ""];
         for (const s of out.subtasks) {
-          lines.push(`• [${s.id}] ${s.title} → 分配给 ${s.harness || s.tier || "llm"}${s.agent ? ` / ${s.agent}` : ""}`);
+          lines.push(`- [${s.id}] ${s.title} 分配给 ${s.harness || s.tier || "llm"}${s.agent ? ` / ${s.agent}` : ""}`);
           lines.push(`  指令：${s.prompt}`);
         }
         return lines.join("\n");
@@ -1050,7 +1088,7 @@
       tr.querySelector("button").addEventListener("click", () => {
         state.inspectedNodeId = null;
         $("btn-fork-node").hidden = true;
-        $("inspector-title").textContent = `${att.node_id} · 第 ${att.attempt_no} 次${labelKind(att.kind)}`;
+        $("inspector-title").textContent = `${att.node_id} / 第 ${att.attempt_no} 次${labelKind(att.kind)}`;
         setView("dag", true);
         renderMarkdown($("inspector-readable"), summarizeOutput(att));
         $("inspector-body").textContent = JSON.stringify(att, null, 2);
@@ -1149,7 +1187,7 @@
       const title = worker.node_id.split("::worker::").pop();
       const body = element("div", null, "markdown-body");
       renderMarkdown(body, summarizeOutput(worker));
-      details.append(element("summary", `子任务 ${title} · ${labelStatus(worker.status)}`), body);
+      details.append(element("summary", `子任务 ${title} / ${labelStatus(worker.status)}`), body);
       container.append(details);
     }
   }
@@ -1194,7 +1232,7 @@
       $("live-console").open = true;
       state.logsOpened = true;
     }
-    const visibleText = text || "等待输出…";
+    const visibleText = text || (ticking.has(summary.run.status) ? "等待输出…" : "暂无实时日志输出");
     if (pre.textContent !== visibleText) {
       pre.textContent = visibleText;
       if (follow) pre.scrollTop = pre.scrollHeight;
@@ -1208,7 +1246,9 @@
     $("empty-state").hidden = true;
     $("run-detail").hidden = false;
     const { run, metrics = {}, approvals } = summary;
-    $("detail-status").textContent = labelStatus(run.status);
+    const dot = element("span", null, "status-dot");
+    dot.setAttribute("aria-hidden", "true");
+    $("detail-status").replaceChildren(dot, labelStatus(run.status));
     $("detail-status").className = `badge ${run.status}`;
     $("btn-copy-run-id").title = run.id;
     $("detail-workflow-name").textContent = run.workflow_name;
@@ -1217,12 +1257,13 @@
     const resumable = run.status === "interrupted" ||
       (["running", "pending", "rolling_back"].includes(run.status) && run.owner_pid == null);
     const guide = $("guide-banner");
-    guide.textContent = waiting ? `等待确认 · ${pending.action_summary}`
+    guide.textContent = waiting ? `等待确认 / ${pending.action_summary}`
       : resumable ? "任务已保存断点，可从断点继续跑。"
       : run.status === "rolled_back" ? recoveryMessage(summary) : "";
     guide.hidden = !guide.textContent;
     $("detail-error").hidden = !run.error;
     $("detail-error").textContent = run.error || "";
+    if (run.error) $("detail-error").prepend(iconSvg("alert"));
 
     $("metric-current-node").textContent = run.current_node_id || labelStatus(run.status);
     $("metric-current-node").title = $("metric-current-node").textContent;
@@ -1500,8 +1541,8 @@
       const scope = workflow.rollback_on_failure === false ? "未启用失败自动回滚"
         : workflow.rollback_on_failure === true ? "失败时仅回滚有记录的沙盒操作和可补偿步骤" : "回滚范围以工作流记录为准";
       $("approval-meta-tags").replaceChildren(
-        element("span", `目录 · ${workflow.sandbox?.workspace_root || run.workspace_root || "未指定"}`, "badge"),
-        element("span", `执行者 · ${executor}`, "badge"),
+        element("span", `目录 / ${workflow.sandbox?.workspace_root || run.workspace_root || "未指定"}`, "badge"),
+        element("span", `执行者 / ${executor}`, "badge"),
         element("span", `${scope}，外部 CLI 改动需自行核对`, "badge")
       );
       approvalDialog.dataset.run = run.id;
@@ -1816,7 +1857,7 @@
       const s = data.summary || {};
       $("harnesses-summary").textContent =
         `共找到 ${s.installed_harnesses || 0} 个可用工具、${s.total_agents || 0} 个专职助手、${s.total_skills || 0} 个技能（仅读取说明，绝不读取密钥）`;
-      $("btn-harnesses").textContent = `本机助手 (${s.installed_harnesses || 0})`;
+      $("harnesses-label").textContent = `本机助手 (${s.installed_harnesses || 0})`;
 
       const container = $("harnesses-container");
       container.innerHTML = "";
@@ -1882,7 +1923,7 @@
             </div>
             ${h.installed ? `<button type="button" class="btn btn-secondary btn-sm btn-use-harness">叫它干活</button>` : ""}
           </div>
-          ${metaParts.length ? `<div class="harness-meta" title="${escapeHtml(metaParts.join(" · "))}">${escapeHtml(metaParts.join(" · "))}</div>` : ""}
+          ${metaParts.length ? `<div class="harness-meta" title="${escapeHtml(metaParts.join(" / "))}">${escapeHtml(metaParts.join(" / "))}</div>` : ""}
         `;
 
         if (h.installed) {
@@ -2075,11 +2116,12 @@
     state.customAgents = harnessesData.custom_agents || [];
     state.providers = providersData.models || {};
     state.ollamaModels = ollamaData.models || [];
-    $("version-label").textContent = `v${health.version} · 多 Agent 调度台`;
+    $("version-label").textContent = `v${health.version}`;
+    $("version-label").hidden = false;
     $("db-path").textContent = health.db_path;
     $("db-path").title = health.db_path;
     if (harnessesData.summary?.installed_harnesses != null) {
-      $("btn-harnesses").textContent = `本机助手 (${harnessesData.summary.installed_harnesses})`;
+      $("harnesses-label").textContent = `本机助手 (${harnessesData.summary.installed_harnesses})`;
     }
 
     state.presets = presetsData.presets || [];
