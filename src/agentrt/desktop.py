@@ -15,7 +15,7 @@ from pathlib import Path
 
 import uvicorn
 
-from .server import create_app
+from .server import create_app, ui_state
 
 
 def _ensure_macos_path() -> None:
@@ -102,13 +102,33 @@ def launch_desktop(
 
     import webview
 
-    webview.create_window(
+    state = ui_state()
+
+    def dimension(key: str, default: int, minimum: int) -> int:
+        value = state.get(key)
+        return value if isinstance(value, int) and value >= minimum else default
+
+    window = webview.create_window(
         title="AgentRT — Durable Agent Runtime",
         url=base_url,
-        width=1260,
-        height=820,
+        width=dimension("width", 1260, 920),
+        height=dimension("height", 820, 620),
         min_size=(920, 620),
     )
+    def on_closing() -> None:
+        engine = app.state.engine
+        for rid in engine.active_run_ids():
+            engine.cancel(rid)
+        try:
+            ui_state(width=int(window.width), height=int(window.height))
+        except OSError:
+            pass
+        # Allow subprocess monitors to kill their process groups before daemon threads exit.
+        deadline = time.monotonic() + 3
+        while engine.active_run_ids() and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    window.events.closing += on_closing
     try:
         webview.start()
     finally:

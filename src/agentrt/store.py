@@ -60,22 +60,26 @@ class StepCompletion:
     usage: dict[str, Any] | None = None
 
 
-SCHEMA_SQL = """
+_RUN_SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id                      TEXT PRIMARY KEY,
     workflow_name           TEXT NOT NULL,
     workflow_snapshot_json  TEXT NOT NULL,
     status                  TEXT NOT NULL CHECK (status IN (
                               'pending', 'running', 'waiting_approval',
-                              'succeeded', 'failed', 'rolling_back', 'rolled_back'
+                              'succeeded', 'failed', 'rolling_back', 'rolled_back', 'cancelled'
                             )),
     current_node_id         TEXT,
     context_json            TEXT NOT NULL DEFAULT '{}',
     owner_pid               INTEGER,
     error                   TEXT,
     created_at              TEXT NOT NULL,
-    updated_at              TEXT NOT NULL
+    updated_at              TEXT NOT NULL,
+    rev                     INTEGER NOT NULL DEFAULT 0
 );
+"""
+
+SCHEMA_SQL = _RUN_SCHEMA + """
 
 CREATE TABLE IF NOT EXISTS step_attempts (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,9 +173,28 @@ def _build_attempt_where(
     return " AND ".join(clauses), params
 
 
+def _bump_run_rev(conn: sqlite3.Connection, run_id: str, now: str) -> None:
+    conn.execute("UPDATE runs SET rev = rev + 1, updated_at = ? WHERE id = ?", (now, run_id))
+
+
+def _attempt_run_id(conn: sqlite3.Connection, attempt_id: int) -> str:
+    row = conn.execute("SELECT run_id FROM step_attempts WHERE id = ?", (attempt_id,)).fetchone()
+    if row is None:
+        raise KeyError(f"Attempt {attempt_id} not found")
+    return row["run_id"]
+
+
+def _wall_ms(first: str | None, last: str | None, longest: int) -> int:
+    if not first or not last:
+        return longest
+    elapsed = datetime.fromisoformat(last) - datetime.fromisoformat(first)
+    return max(longest, int(elapsed.total_seconds() * 1000))
+
+
 def _finish_attempt_row(
     conn: sqlite3.Connection, attempt_id: int, status: str, fields: dict[str, Any]
 ) -> None:
+    _bump_run_rev(conn, _attempt_run_id(conn, attempt_id), fields["finished_at"])
     usage = fields.get("usage") or {}
     conn.execute(
         _FINISH_ATTEMPT_SQL,
@@ -230,6 +253,22 @@ class SQLiteStore:
         conn = self._connect()
         try:
             conn.executescript(SCHEMA_SQL)
+            conn.execute("PRAGMA foreign_keys=OFF")
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                names = [r["name"] for r in conn.execute("PRAGMA table_info(runs)")]
+                if "rev" not in names:
+                    conn.execute("ALTER TABLE runs ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
+                    names.append("rev")
+                ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='runs'").fetchone()[0]
+                if "'cancelled'" not in ddl:
+                    conn.execute(_RUN_SCHEMA.replace("IF NOT EXISTS runs", "runs_v11"))
+                    columns = ", ".join(names)
+                    conn.execute(f"INSERT INTO runs_v11 ({columns}) SELECT {columns} FROM runs")
+                    conn.execute("DROP TABLE runs")
+                    conn.execute("ALTER TABLE runs_v11 RENAME TO runs")
+                    if conn.execute("PRAGMA foreign_key_check").fetchone():
+                        raise sqlite3.IntegrityError("Invalid reference after runs migration")
         finally:
             conn.close()
         with self._tx(immediate=True) as conn:
@@ -302,13 +341,14 @@ class SQLiteStore:
             columns = """node_id, kind, attempt_no, status, model_tier, model_name,
                          duration_ms, prompt_tokens, completion_tokens, total_tokens,
                          input_json, output_json, rollback_meta_json, error, started_at, finished_at"""
+            copied = columns.replace("rollback_meta_json", "NULL")
             conn.execute(
                 f"""INSERT INTO step_attempts (run_id, {columns})
-                    SELECT ?, {columns} FROM step_attempts
+                    SELECT ?, {copied} FROM step_attempts
                     WHERE run_id = ? AND kind = 'execute' AND status = 'succeeded'
                       AND (? IS NULL OR id < ?) AND node_id != ? AND instr(node_id, ?) != 1
                     ORDER BY id""",
-                (new_run_id, source_run_id, cutoff, cutoff, from_node_id, f"{from_node_id}::turn_"),
+                (new_run_id, source_run_id, cutoff, cutoff, from_node_id, f"{from_node_id}::"),
             )
             context = source["context"].copy()
             context["steps"] = {
@@ -346,8 +386,31 @@ class SQLiteStore:
         def total(field: str) -> int:
             return sum(a[field] or 0 for a in attempts)
 
+        first = min((a["started_at"] for a in attempts), default=None)
+        last = max((a["finished_at"] for a in attempts if a["finished_at"]), default=None)
+        if run["status"] in ("running", "rolling_back") or any(a["status"] == "running" for a in attempts):
+            last = _utc_now()
+        longest = max((a["duration_ms"] or 0 for a in attempts), default=0)
+        compensations = [a["output"] or {} for a in attempts
+                         if a["kind"] == "compensate" and a["status"] == "succeeded"]
+        external = 0
+        for attempt in attempts:
+            data = attempt["input"]
+            if attempt["kind"] == "execute" and isinstance(data, dict) and (
+                data.get("tool") == "exec" or data.get("harness") not in (None, "", "llm_local", "llm_cloud")
+            ):
+                external += 1
         return {
             "run": run,
+            "timing": {
+                "wall_duration_ms": _wall_ms(first, last, longest),
+                "cumulative_duration_ms": total("duration_ms"),
+            },
+            "rollback_summary": {
+                "restored_files": sum("fs_restore" in out for out in compensations),
+                "compensated_steps": sum("explicit" in out for out in compensations),
+                "external_steps": external,
+            },
             "attempts": attempts,
             "approvals": self.list_approvals(run_id),
             "metrics": {
@@ -358,6 +421,78 @@ class SQLiteStore:
                 "tier_counts": tier_counts,
             },
         }
+
+    def delete_run(self, run_id: str) -> bool:
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT status, owner_pid FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if row is None:
+                return False
+            if row["status"] == "running" and _is_pid_alive(row["owner_pid"] or 0):
+                raise RunLockedError(f"Run '{run_id}' is active")
+            conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+            return True
+
+    def list_runs_summary(
+        self, *, limit: int = 40, offset: int = 0, q: str | None = None, status: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        sql = """
+            WITH matches AS (
+                SELECT id, workflow_name, status, current_node_id, created_at, updated_at, rev
+                FROM runs
+                WHERE (:status IS NULL OR status = :status)
+                  AND (instr(lower(workflow_name), lower(:q)) OR instr(lower(id), lower(:q)))
+            ), page AS (
+                SELECT * FROM matches ORDER BY updated_at DESC, id LIMIT :limit OFFSET :offset
+            ), stats AS (
+                SELECT a.run_id, a.model_tier, count(*) AS n,
+                       sum(a.duration_ms) AS total_duration_ms, sum(a.prompt_tokens) AS total_prompt_tokens,
+                       sum(a.completion_tokens) AS total_completion_tokens, sum(a.total_tokens) AS total_tokens,
+                       min(a.started_at) AS first_start, max(a.finished_at) AS last_finish,
+                       max(a.duration_ms) AS longest, max(a.status = 'running') AS active
+                FROM page p JOIN step_attempts a ON a.run_id = p.id GROUP BY a.run_id, a.model_tier
+            ), pending AS (
+                SELECT run_id, count(*) AS pending_approvals FROM page p
+                JOIN approvals a ON a.run_id = p.id WHERE a.status = 'pending' GROUP BY run_id
+            )
+            SELECT totals.total, p.*, s.*, coalesce(pending_approvals, 0) AS pending_approvals
+            FROM (SELECT count(*) AS total FROM matches) totals
+            LEFT JOIN page p ON 1 LEFT JOIN stats s ON s.run_id = p.id
+            LEFT JOIN pending ON pending.run_id = p.id ORDER BY p.updated_at DESC, p.id
+        """
+        conn = self._connect()
+        try:
+            rows = conn.execute(sql, dict(limit=max(0, limit), offset=max(0, offset),
+                                          q=(q or "").strip(), status=status or None)).fetchall()
+        finally:
+            conn.close()
+        keys = ("total_duration_ms", "total_prompt_tokens", "total_completion_tokens", "total_tokens")
+        cards = {}
+        now = _utc_now()
+        for row in rows:
+            rid = row["id"]
+            if rid is None:
+                continue
+            if rid not in cards:
+                cards[rid] = {key: row[key] for key in (
+                    "id", "workflow_name", "status", "current_node_id", "created_at",
+                    "updated_at", "rev", "pending_approvals",
+                )}
+                cards[rid]["metrics"] = dict.fromkeys(keys, 0)
+                cards[rid]["metrics"]["tier_counts"] = {}
+                cards[rid]["wall_duration_ms"] = 0
+                first, last = now, ""
+            card = cards[rid]
+            metrics = card["metrics"]
+            for key in keys:
+                metrics[key] += row[key] or 0
+            if row["model_tier"]:
+                metrics["tier_counts"][row["model_tier"]] = row["n"]
+            if row["first_start"]:
+                first = min(first, row["first_start"])
+                active = row["active"] or row["status"] in ("running", "rolling_back")
+                last = max(last, now if active else row["last_finish"] or "")
+                card["wall_duration_ms"] = _wall_ms(first, last, max(card["wall_duration_ms"], row["longest"] or 0))
+        return list(cards.values()), rows[0]["total"]
 
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         conn = self._connect()
@@ -388,12 +523,14 @@ class SQLiteStore:
                 "UPDATE runs SET owner_pid = ?, status = ?, updated_at = ? WHERE id = ?",
                 (owner, new_status, now, run_id),
             )
+            _bump_run_rev(conn, run_id, now)
             updated = conn.execute(_SELECT_RUN_BY_ID_SQL, (run_id,)).fetchone()
             return self._decode_run(updated)
 
     def release_run(self, run_id: str, status: str | None = None, error: str | None = None) -> None:
         now = _utc_now()
         with self._tx(immediate=True) as conn:
+            _bump_run_rev(conn, run_id, now)
             if status is not None:
                 conn.execute(
                     "UPDATE runs SET owner_pid = NULL, status = ?, error = COALESCE(?, error), updated_at = ? WHERE id = ?",
@@ -405,12 +542,15 @@ class SQLiteStore:
                     (now, run_id),
                 )
 
-    def set_run_status(self, run_id: str, status: str, error: str | None = None) -> None:
+    def set_run_status(
+        self, run_id: str, status: str, error: str | None = None, *, clear_error: bool = False,
+    ) -> None:
         now = _utc_now()
         with self._tx(immediate=True) as conn:
+            _bump_run_rev(conn, run_id, now)
             conn.execute(
-                "UPDATE runs SET status = ?, error = COALESCE(?, error), updated_at = ? WHERE id = ?",
-                (status, error, now, run_id),
+                "UPDATE runs SET status = ?, error = CASE WHEN ? THEN NULL ELSE coalesce(?, error) END WHERE id = ?",
+                (status, clear_error, error, run_id),
             )
 
     @staticmethod
@@ -418,6 +558,7 @@ class SQLiteStore:
         return {
             "id": row["id"],
             "workflow_name": row["workflow_name"],
+            "rev": row["rev"],
             "workflow_snapshot": _loads(row["workflow_snapshot_json"], {}),
             "status": row["status"],
             "current_node_id": row["current_node_id"],
@@ -457,6 +598,8 @@ class SQLiteStore:
                 f"UPDATE step_attempts SET status = 'interrupted', finished_at = ?, error = COALESCE(error, ?) WHERE {where_sql}",
                 params,
             )
+            if cur.rowcount:
+                _bump_run_rev(conn, run_id, now)
             return cur.rowcount
 
     def start_attempt(self, spec: AttemptStart) -> int:
@@ -480,7 +623,14 @@ class SQLiteStore:
                     now,
                 ),
             )
+            _bump_run_rev(conn, spec.run_id, now)
             return int(cur.lastrowid)
+
+    def update_attempt_rollback_meta(self, attempt_id: int, rollback_meta: dict[str, Any]) -> None:
+        with self._tx(immediate=True) as conn:
+            _bump_run_rev(conn, _attempt_run_id(conn, attempt_id), _utc_now())
+            conn.execute("UPDATE step_attempts SET rollback_meta_json = ? WHERE id = ?",
+                         (_dumps(rollback_meta), attempt_id))
 
     def complete_attempt_and_advance(self, completion: StepCompletion) -> None:
         """Atomically persist step output, rollback snapshot, context, and next node pointer."""
@@ -635,6 +785,7 @@ class SQLiteStore:
                 "UPDATE runs SET status = 'waiting_approval', owner_pid = NULL, updated_at = ? WHERE id = ?",
                 (now, run_id),
             )
+            _bump_run_rev(conn, run_id, now)
             row = conn.execute("SELECT * FROM approvals WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row)
 
@@ -703,5 +854,6 @@ class SQLiteStore:
                 "UPDATE runs SET status = 'pending', updated_at = ? WHERE id = ? AND status = 'waiting_approval'",
                 (now, run_id),
             )
+            _bump_run_rev(conn, run_id, now)
             updated = conn.execute("SELECT * FROM approvals WHERE id = ?", (row["id"],)).fetchone()
             return dict(updated)

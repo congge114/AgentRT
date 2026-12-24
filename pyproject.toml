@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentrt"
-version = "1.0.0"
+version = "1.1.0"
 description = "Lightweight CLI-first Durable Agent Runtime with SQLite checkpointing, model routing, tool sandbox, HITL, and Saga rollback."
 readme = "README.md"
 requires-python = ">=3.11"

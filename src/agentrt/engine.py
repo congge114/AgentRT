@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import re
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,7 @@ from typing import Any, Callable
 from .harnesses import build_harness_command, discover_harnesses, load_agent_body, resolve_harness_agent
 from .providers import merge_default_models
 from .router import RouteDecision, call_openai_compatible, select_route
-from .sandbox import ToolSandbox, redact_secrets, restore_fs_snapshot
+from .sandbox import RunCancelledError, ToolSandbox, _check_cancelled, redact_secrets, restore_fs_snapshot
 from .schema import (
     NodeSpec,
     WorkflowSpec,
@@ -24,7 +25,7 @@ from .schema import (
     render_value,
     validate_output_schema,
 )
-from .store import AttemptStart, SQLiteStore, StepCompletion
+from .store import AttemptStart, RunLockedError, SQLiteStore, StepCompletion
 
 MAX_CRASH_RECOVERIES_PER_NODE = 5
 
@@ -126,7 +127,19 @@ class RunResult:
 class DurableEngine:
     """Executes workflows step-by-step with atomic SQLite checkpoints."""
 
-    def __init__(self, store: SQLiteStore, snapshot_dir: str | Path | None = None) -> None:
+    _active_lock = threading.Lock()
+    _active_runs: dict[str, threading.Event] = {}
+
+    @classmethod
+    def active_run_ids(cls) -> list[str]:
+        with cls._active_lock:
+            return list(cls._active_runs)
+
+    def __init__(
+        self, store: SQLiteStore, snapshot_dir: str | Path | None = None,
+        on_log: Callable[[str, str, str], None] | None = None,
+    ) -> None:
+        self.on_log = on_log
         self.store = store
         self.snapshot_dir = (
             Path(snapshot_dir)
@@ -168,14 +181,77 @@ class DurableEngine:
         )
         return self.resume(run["id"]) if auto_resume else self._build_result(run["id"])
 
-    def resume(self, run_id: str) -> RunResult:
-        run = self.store.acquire_run(run_id)
-        workflow = WorkflowSpec.model_validate(run["workflow_snapshot"])
-        sandbox = ToolSandbox(workflow.sandbox, self.snapshot_dir / run_id)
+    def _sandbox_hooks(self, run_id: str, node_id: str, attempt_id: int) -> dict[str, Any]:
+        return {
+            "on_snapshot": lambda meta: self.store.update_attempt_rollback_meta(attempt_id, meta),
+            "cancel_event": self._active_runs[run_id],
+            "on_output": (lambda chunk: self.on_log(run_id, node_id, chunk)) if self.on_log else None,
+        }
 
+    def _finish_cancel(self, run_id: str) -> None:
+        self.store.mark_running_attempts_interrupted(run_id)
+        self.store.release_run(run_id, status="cancelled", error="Cancelled by operator")
+
+    def cancel(self, run_id: str) -> dict[str, Any]:
+        with self._active_lock:
+            event = self._active_runs.get(run_id)
+            if event is not None:
+                event.set()
+                return {"run_id": run_id, "status": "cancelling"}
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise KeyError(f"Run '{run_id}' not found")
+            if run["status"] in ("pending", "running", "waiting_approval"):
+                self._finish_cancel(run_id)
+                return {"run_id": run_id, "status": "cancelled"}
+            return {"run_id": run_id, "status": run["status"]}
+
+    def validate_worker_retry(self, run_id: str) -> None:
+        if run_id in self.active_run_ids():
+            raise RunLockedError(f"Run '{run_id}' is active")
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run '{run_id}' not found")
+        self._check_worker_retry(run)
+
+    def _check_worker_retry(self, run: dict[str, Any]) -> None:
+        node_id = run["current_node_id"]
+        node = run["workflow_snapshot"]["nodes"].get(node_id, {})
+        if run["status"] not in ("failed", "rolled_back", "cancelled", "running") or node.get("type") != "auto_team":
+            raise ValueError("Run is not at a resumable auto_team node")
+        workers = {
+            a["node_id"]: a["status"] for a in self.store.list_attempts(run["id"], kind="execute")
+            if a["node_id"].startswith(f"{node_id}::worker::")
+        }
+        if not any(status in ("failed", "interrupted") for status in workers.values()):
+            raise ValueError("No failed or interrupted workers to retry")
+
+    def retry_failed_workers(self, run_id: str) -> RunResult:
+        return self.resume(run_id, _retry_workers=True)
+
+    def resume(self, run_id: str, *, _retry_workers: bool = False) -> RunResult:
+        with self._active_lock:
+            if run_id in self._active_runs:
+                raise RunLockedError(f"Run '{run_id}' is already active in this process")
+            self._active_runs[run_id] = threading.Event()
         try:
+            run = self.store.acquire_run(run_id)
+            return self._resume_acquired(run_id, run, _retry_workers)
+        finally:
+            with self._active_lock:
+                self._active_runs.pop(run_id, None)
+
+    def _resume_acquired(self, run_id: str, run: dict[str, Any], retry_workers: bool) -> RunResult:
+        try:
+            if retry_workers:
+                self._check_worker_retry(run)
+                self.store.set_run_status(run_id, "running", clear_error=True)
+                run["status"] = "running"
+            workflow = WorkflowSpec.model_validate(run["workflow_snapshot"])
+            sandbox = ToolSandbox(workflow.sandbox, self.snapshot_dir / run_id)
+
             # Terminal states return immediately
-            if run["status"] in ("succeeded", "failed", "rolled_back"):
+            if run["status"] in ("succeeded", "failed", "rolled_back", "cancelled"):
                 self.store.release_run(run_id)
                 return self._build_result(run_id)
 
@@ -192,17 +268,18 @@ class DurableEngine:
             # Normal execution / crash recovery loop
             self.store.set_run_status(run_id, "running")
             return self._execute_loop(run_id, workflow, sandbox)
+        except RunCancelledError:
+            self._finish_cancel(run_id)
+            return self._build_result(run_id)
         except BaseException:
-            # Best-effort release on clean Python exceptions (SIGKILL won't reach here; owner_pid handles it)
-            current = self.store.get_run(run_id)
-            if current and current["status"] not in ("waiting_approval", "succeeded", "failed", "rolled_back"):
-                self.store.release_run(run_id)
+            self.store.release_run(run_id)
             raise
 
     def _execute_loop(
         self, run_id: str, workflow: WorkflowSpec, sandbox: ToolSandbox
     ) -> RunResult:
         while True:
+            _check_cancelled(self._active_runs[run_id])
             run = self.store.get_run(run_id)
             assert run is not None
             node_id = run["current_node_id"]
@@ -267,6 +344,7 @@ class DurableEngine:
             ok, err_msg = execute(
                 run_id, node_id, node, workflow, sandbox, context
             )
+            _check_cancelled(self._active_runs[run_id])
             if not ok:
                 self._handle_failure(run_id, workflow, sandbox, err_msg or f"Node '{node_id}' failed")
                 return self._build_result(run_id)
@@ -274,7 +352,7 @@ class DurableEngine:
     @staticmethod
     def _invoke_team_member(
         spec: dict[str, Any], prompt: str, node: NodeSpec,
-        workflow: WorkflowSpec, sandbox: ToolSandbox,
+        workflow: WorkflowSpec, sandbox: ToolSandbox, **hooks: Any,
     ) -> tuple[Any, str, str, dict[str, Any] | None]:
         harness = spec.get("harness")
         model = spec.get("model")
@@ -297,7 +375,7 @@ class DurableEngine:
                 agent_body=body, extra_args=node.harness_args,
             )
             result = sandbox.execute_harness(
-                cmd, timeout_sec=node.timeout_sec, output_schema=None, parse_json=False,
+                cmd, timeout_sec=node.timeout_sec, output_schema=None, parse_json=False, **hooks,
             )
             output = result.output
             if isinstance(output, dict):
@@ -320,6 +398,7 @@ class DurableEngine:
         node: NodeSpec, workflow: WorkflowSpec, sandbox: ToolSandbox,
         normalize: Callable[[Any], Any] | None = None,
     ) -> Any:
+        _check_cancelled(self._active_runs[run_id])
         attempts = self.store.list_attempts(run_id, phase_id, "execute")
         attempt_id = self.store.start_attempt(AttemptStart(
             run_id, phase_id, "execute", len(attempts) + 1, {**spec, "prompt": prompt},
@@ -327,10 +406,16 @@ class DurableEngine:
         started = time.monotonic()
         usage = None
         try:
-            output, tier, model, usage = self._invoke_team_member(spec, prompt, node, workflow, sandbox)
+            output, tier, model, usage = self._invoke_team_member(
+                spec, prompt, node, workflow, sandbox, **self._sandbox_hooks(run_id, phase_id, attempt_id),
+            )
+            _check_cancelled(self._active_runs[run_id])
             if normalize:
                 output = normalize(output)
+        except RunCancelledError:
+            raise
         except Exception as exc:
+            _check_cancelled(self._active_runs[run_id])
             self.store.fail_attempt(
                 attempt_id, f"{type(exc).__name__}: {exc}", usage=usage or getattr(exc, "usage", None),
                 duration_ms=int((time.monotonic() - started) * 1000),
@@ -387,7 +472,10 @@ class DurableEngine:
                 for sub_id, future in futures.items():
                     try:
                         outputs[sub_id] = future.result()
+                    except RunCancelledError:
+                        raise
                     except Exception as exc:
+                        _check_cancelled(self._active_runs[run_id])
                         raise RuntimeError(f"Subtask '{sub_id}' failed: {exc}") from exc
         return {task["id"]: outputs[task["id"]] for task in tasks}
 
@@ -431,6 +519,7 @@ class DurableEngine:
             outputs = self._run_team_workers(
                 run_id, node_id, node, workflow, sandbox, plan["subtasks"], saved,
             )
+            _check_cancelled(self._active_runs[run_id])
             if synth_id in saved:
                 summary = saved[synth_id]
             else:
@@ -440,7 +529,10 @@ class DurableEngine:
                     f"Strategy: {plan['strategy']}\nWorker outputs: {json.dumps(outputs, ensure_ascii=False)}"
                 )
                 summary = self._run_team_attempt(run_id, synth_id, planner, prompt, node, workflow, sandbox)
+        except RunCancelledError:
+            raise
         except Exception as exc:
+            _check_cancelled(self._active_runs[run_id])
             return False, str(exc)
 
         output = {
@@ -455,7 +547,10 @@ class DurableEngine:
             validate_output_schema(output, node.output_schema)
             context["steps"][node_id] = output
             next_node = self._select_next_node(node, context, output)
+        except RunCancelledError:
+            raise
         except Exception as exc:
+            _check_cancelled(self._active_runs[run_id])
             self.store.fail_attempt(parent_id, str(exc))
             return False, str(exc)
         self.store.complete_attempt_and_advance(StepCompletion(
@@ -477,6 +572,7 @@ class DurableEngine:
         transcript: list[dict[str, Any]] = []
         env = self._eval_env(context)
         for turn in range(1, node.max_turns + 1):
+            _check_cancelled(self._active_runs[run_id])
             turn_node_id = f"{node_id}::turn_{turn}"
             attempts = self.store.list_attempts(run_id, turn_node_id, "execute")
             saved = next((a for a in attempts if a["status"] == "succeeded"), None)
@@ -521,6 +617,7 @@ class DurableEngine:
                     response = call_openai_compatible(
                         route.endpoint, prompt, system=system, expect_json=True, output_schema=None,
                     )
+                    _check_cancelled(self._active_runs[run_id])
                     record = response["content"]
                     usage = response.get("usage")
                     if digest and hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest() != digest:
@@ -547,12 +644,16 @@ class DurableEngine:
                     attempt_id = self.store.start_attempt(proposal)
                     result = sandbox.execute(
                         tool, args, timeout_sec=node.timeout_sec, capture_rollback=node.auto_rollback,
+                        **self._sandbox_hooks(run_id, turn_node_id, attempt_id),
                     )
                     rollback_meta = result.rollback_meta
                     record["observation"] = result.output
                 else:
                     raise ValueError("Agent action must be 'tool' or 'final'")
+            except RunCancelledError:
+                raise
             except Exception as exc:
+                _check_cancelled(self._active_runs[run_id])
                 error = f"{type(exc).__name__}: {exc}"
                 if attempt_id is None:
                     attempt_id = self.store.start_attempt(proposal)
@@ -629,6 +730,7 @@ class DurableEngine:
                     return False, f"Branch '{b}' failed: {error}"
                 outputs[b] = self.store.list_attempts(run_id, node_id=b, kind="execute")[-1]["output"]
 
+        _check_cancelled(self._active_runs[run_id])
         parallel_output = {b: outputs[b] for b in node.branches}
         attempts = self.store.list_attempts(run_id, node_id=node_id, kind="execute")
         attempt_id = self.store.start_attempt(
@@ -640,7 +742,10 @@ class DurableEngine:
             snapshot["steps"].update(parallel_output)
             snapshot["steps"][node_id] = parallel_output
             next_node = self._select_next_node(node, snapshot, parallel_output)
+        except RunCancelledError:
+            raise
         except Exception as exc:
+            _check_cancelled(self._active_runs[run_id])
             error = f"{type(exc).__name__}: {exc}"
             self.store.fail_attempt(attempt_id, error, duration_ms=int((time.monotonic() - started) * 1000))
             return False, error
@@ -704,7 +809,7 @@ class DurableEngine:
 
     @staticmethod
     def _invoke_node(
-        node: NodeSpec, prepared: _PreparedAttempt, sandbox: ToolSandbox
+        node: NodeSpec, prepared: _PreparedAttempt, sandbox: ToolSandbox, **hooks: Any,
     ) -> tuple[Any, dict[str, Any] | None, str | None, dict[str, Any] | None]:
         if node.type == "llm":
             assert prepared.route is not None
@@ -723,6 +828,7 @@ class DurableEngine:
                 timeout_sec=node.timeout_sec,
                 output_schema=node.output_schema,
                 parse_json=node.expect_json or node.output_schema is not None,
+                **hooks,
             )
             return tool_res.output, None, prepared.model_name, None
 
@@ -734,6 +840,7 @@ class DurableEngine:
                 timeout_sec=node.timeout_sec,
                 output_schema=node.output_schema,
                 capture_rollback=node.auto_rollback,
+                **hooks,
             )
             return tool_res.output, tool_res.rollback_meta, None, None
 
@@ -754,6 +861,7 @@ class DurableEngine:
         branch: bool = False,
     ) -> tuple[bool, str | None]:
         while True:
+            _check_cancelled(self._active_runs[run_id])
             attempts = self.store.list_attempts(run_id, node_id=node_id, kind="execute")
             failed = [a for a in attempts if a["status"] == "failed"]
             interrupted = [a for a in attempts if a["status"] == "interrupted"]
@@ -766,7 +874,10 @@ class DurableEngine:
             failed_tier = failed[-1]["model_tier"] if failed else None
             try:
                 prepared = self._prepare_attempt(node, workflow, context, failed_tier)
+            except RunCancelledError:
+                raise
             except Exception as exc:
+                _check_cancelled(self._active_runs[run_id])
                 if not branch:
                     raise
                 prepared = _PreparedAttempt(input_data={})
@@ -791,8 +902,14 @@ class DurableEngine:
             try:
                 if preparation_error is not None:
                     raise preparation_error
-                output_data, rollback_meta, model_name, usage = self._invoke_node(node, prepared, sandbox)
+                output_data, rollback_meta, model_name, usage = self._invoke_node(
+                    node, prepared, sandbox, **self._sandbox_hooks(run_id, node_id, attempt_id),
+                )
+                _check_cancelled(self._active_runs[run_id])
+            except RunCancelledError:
+                raise
             except Exception as exc:
+                _check_cancelled(self._active_runs[run_id])
                 err_msg = f"{type(exc).__name__}: {exc}"
                 self.store.fail_attempt(
                     attempt_id,
@@ -805,7 +922,7 @@ class DurableEngine:
                 if len(failed) + 1 >= node.retry.max_attempts:
                     return False, err_msg
                 if node.retry.backoff_sec > 0:
-                    time.sleep(node.retry.backoff_sec)
+                    self._active_runs[run_id].wait(node.retry.backoff_sec)
                 continue
 
             duration_ms = int((time.monotonic() - started) * 1000)
@@ -914,13 +1031,17 @@ class DurableEngine:
                     comp_input["args"],
                     timeout_sec=compensate_spec.timeout_sec,
                     capture_rollback=False,
+                    **self._sandbox_hooks(run_id, node_id, attempt_id),
                 )
                 outputs["explicit"] = res.output
             if has_fs_snapshot and rollback_meta is not None:
                 outputs["fs_restore"] = restore_fs_snapshot(sandbox.workspace_root, rollback_meta)
             self.store.complete_compensation_attempt(attempt_id, output_data=outputs)
             return None
+        except RunCancelledError:
+            raise
         except Exception as exc:
+            _check_cancelled(self._active_runs[run_id])
             err = f"{type(exc).__name__}: {exc}"
             self.store.fail_attempt(attempt_id, err)
             return f"{node_id}: {err}"
@@ -935,6 +1056,7 @@ class DurableEngine:
 
         rollback_errors: list[str] = []
         for step in reversed(self._ordered_succeeded_steps(run_id)):
+            _check_cancelled(self._active_runs[run_id])
             err = self._compensate_step(run_id, step, workflow, context, sandbox)
             if err is not None:
                 rollback_errors.append(err)

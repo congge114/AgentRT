@@ -5,6 +5,7 @@
     waiting_approval: "等你确认",
     succeeded: "已完成",
     failed: "失败",
+    cancelled: "已停止",
     interrupted: "上次中断",
     rolling_back: "正在撤销",
     rolled_back: "已自动撤销",
@@ -42,6 +43,15 @@
     selectedPlatform: "antigravity",
     eventSource: null,
     listTimer: null,
+    listSeq: 0,
+    selectSeq: 0,
+    filter: "",
+    reconnectTimer: null,
+    activeView: null,
+    manualView: false,
+    logsOpened: false,
+    resultText: "",
+    snapshotTime: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -63,6 +73,9 @@
 
   function showToast(msg) {
     const el = $("toast");
+    const dialogs = document.querySelectorAll("dialog[open]");
+    const host = dialogs[dialogs.length - 1] || $("workspace");
+    if (el.parentElement !== host) host.append(el);
     el.textContent = msg;
     el.hidden = false;
     clearTimeout(el._timer);
@@ -73,7 +86,125 @@
     return String(value ?? "")
       .replaceAll("&", "&amp;")
       .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;");
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+  }
+
+  function element(tag, text, className) {
+    const el = document.createElement(tag);
+    if (text != null) el.textContent = text;
+    if (className) el.className = className;
+    return el;
+  }
+
+  function actionButton(label, handler, className = "btn-ghost") {
+    const button = element("button", label, className);
+    button.type = "button";
+    button.addEventListener("click", handler);
+    return button;
+  }
+
+  async function copyText(text) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const input = element("textarea");
+      input.className = "sr-only";
+      input.value = text;
+      document.body.append(input);
+      input.select();
+      try {
+        if (!document.execCommand("copy")) throw new Error();
+      } catch {
+        return showToast("复制失败，请手动选择文本复制");
+      } finally {
+        input.remove();
+      }
+    }
+    showToast("已复制");
+  }
+
+  function appendInline(parent, text) {
+    const tokens = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g;
+    let start = 0;
+    for (const match of text.matchAll(tokens)) {
+      if (match.index > start) parent.append(element("span", text.slice(start, match.index)));
+      const tag = match[1] ? "code" : match[2] ? "strong" : "em";
+      parent.append(element(tag, match[1] || match[2] || match[3]));
+      start = match.index + match[0].length;
+    }
+    if (start < text.length) parent.append(element("span", text.slice(start)));
+    return parent;
+  }
+
+  function renderMarkdown(container, text) {
+    const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+    const fragment = document.createDocumentFragment();
+    const listItem = /^\s*([-*]|\d+\.)\s+(.+)$/;
+    const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((s) => s.trim());
+    const isTable = (i) => lines[i].includes("|") && lines[i + 1]?.includes("|")
+      && cells(lines[i + 1]).every((cell) => /^:?-{3,}:?$/.test(cell));
+    const beginsBlock = (i) => /^\s*(?:```|#{1,4}\s|>|$)/.test(lines[i]) || listItem.test(lines[i]) || isTable(i);
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i].trim();
+      const heading = line.match(/^(#{1,4})\s+(.+)/);
+      const item = lines[i].match(listItem);
+      if (!line) {
+        i++;
+      } else if (line.startsWith("```")) {
+        const body = [];
+        i++;
+        while (i < lines.length && lines[i].trim() !== "```") body.push(lines[i++]);
+        if (i < lines.length) i++;
+        const code = body.join("\n");
+        const block = element("div", null, "md-code");
+        const header = element("div", null, "md-code-header");
+        header.append(element("span", line.slice(3).trim() || "代码"), actionButton("复制", () => copyText(code)));
+        const pre = element("pre");
+        pre.append(element("code", code));
+        block.append(header, pre);
+        fragment.append(block);
+      } else if (heading) {
+        fragment.append(appendInline(element("h" + heading[1].length), heading[2]));
+        i++;
+      } else if (isTable(i)) {
+        const wrap = element("div", null, "md-table");
+        const table = element("table");
+        const head = table.createTHead().insertRow();
+        for (const cell of cells(lines[i])) head.append(appendInline(element("th"), cell));
+        i += 2;
+        const body = table.createTBody();
+        while (i < lines.length && lines[i].includes("|") && !lines[i].trim().startsWith("```")) {
+          const row = body.insertRow();
+          for (const cell of cells(lines[i++])) appendInline(row.insertCell(), cell);
+        }
+        wrap.append(table);
+        fragment.append(wrap);
+      } else if (item) {
+        const ordered = item[1].endsWith(".");
+        const list = element(ordered ? "ol" : "ul");
+        if (ordered) list.start = parseInt(item[1], 10);
+        while (i < lines.length) {
+          const next = lines[i].match(listItem);
+          if (!next || next[1].endsWith(".") !== ordered) break;
+          list.append(appendInline(element("li"), next[2]));
+          i++;
+        }
+        fragment.append(list);
+      } else if (line.startsWith(">")) {
+        const quote = [];
+        while (i < lines.length && /^\s*>/.test(lines[i])) quote.push(lines[i++].replace(/^\s*> ?/, ""));
+        fragment.append(appendInline(element("blockquote"), quote.join("\n")));
+      } else {
+        const paragraph = [lines[i++]];
+        while (i < lines.length && !beginsBlock(i)) paragraph.push(lines[i++]);
+        fragment.append(appendInline(element("p"), paragraph.join("\n")));
+      }
+    }
+    container.replaceChildren(fragment);
   }
 
   function yamlQuote(str) {
@@ -144,6 +275,11 @@
 
   function updateSimpleExecutorHint() {
     const plat = state.selectedPlatform;
+    if (state.dispatchMode === "auto_team") {
+      $("simple-executor-hint").textContent =
+        `由 ${PLATFORM_NAMES[plat] || plat} 作为主控自动拆解子任务，并行派给勾选的团队成员执行并汇总最终结果。`;
+      return;
+    }
     const val = $("simple-agent-select").value;
     if (plat === "llm_local") {
       $("simple-executor-hint").textContent = "直接调用本机 Ollama 模型（可在左侧「模型设置」一键扫描本机模型）。";
@@ -419,6 +555,97 @@
     return picked;
   }
 
+  async function rememberWorkspace(path) {
+    if (!path) return;
+    state.workspaceRoot = path;
+    try {
+      await api("/api/ui-prefs", { method: "PUT", body: JSON.stringify({ last_workspace: path }) });
+    } catch (err) {
+      showToast(`无法保存工作目录：${err.message}`);
+    }
+  }
+
+  function applyTeamPreset(preset) {
+    const workers = preset.workers || preset.team_workers || [];
+    const checkboxes = [...$("simple-team-roster").querySelectorAll("input")];
+    const picked = new Set();
+    for (const worker of workers) {
+      const match = checkboxes.find((cb) => {
+        const spec = JSON.parse(cb.dataset.spec);
+        return !picked.has(cb) && spec.harness === worker.harness && spec.agent === worker.agent
+          && (!worker.model || spec.model === worker.model)
+          && (worker.agent || !worker.description || spec.description === worker.description);
+      });
+      if (match) picked.add(match);
+    }
+    for (const cb of checkboxes) cb.checked = picked.has(cb);
+    if (picked.size !== workers.length) showToast(`有 ${workers.length - picked.size} 个助手不可用，请核对团队成员`);
+  }
+
+  async function refreshTeamPresets() {
+    const data = await api("/api/team-presets");
+    const bar = $("team-presets-bar");
+    bar.replaceChildren();
+    const presets = Array.isArray(data) ? data : data.presets || data.team_presets || [];
+    for (const preset of presets) {
+      const group = element("span", null, "preset-chip");
+      const remove = actionButton("×", async () => {
+        if (!confirm(`删除团队预设「${preset.name}」？`)) return;
+        try {
+          await api(`/api/team-presets/${encodeURIComponent(preset.id)}`, { method: "DELETE" });
+          await refreshTeamPresets();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+      remove.setAttribute("aria-label", `删除预设 ${preset.name}`);
+      group.append(actionButton(preset.name, () => applyTeamPreset(preset)), remove);
+      bar.append(group);
+    }
+  }
+
+  function setupWorkspaceAndTeams() {
+    $("btn-pick-workspace").addEventListener("click", async () => {
+      try {
+        const data = await api("/api/system/pick-folder", { method: "POST" });
+        const path = data.path || data.folder;
+        if (data.cancelled || !path) return;
+        $("simple-workspace").value = path;
+        await rememberWorkspace(path);
+      } catch (err) {
+        showToast(`选择文件夹失败：${err.message}`);
+      }
+    });
+    const nameRow = $("preset-name-row");
+    const nameField = $("team-preset-name");
+    $("btn-save-team-preset").addEventListener("click", () => {
+      nameRow.hidden = !nameRow.hidden;
+      if (!nameRow.hidden) nameField.focus();
+    });
+    nameField.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.metaKey) return;
+      if (event.key === "Enter" || event.key === "Escape") {
+        event.preventDefault();
+        if (event.key === "Enter") $("btn-confirm-team-preset").click();
+        else nameRow.hidden = true;
+      }
+    });
+    $("btn-confirm-team-preset").addEventListener("click", async () => {
+      const workers = selectedTeamWorkers();
+      if (!workers.length) return showToast("请至少勾选一个助手");
+      const name = nameField.value.trim();
+      if (!name) return nameField.focus();
+      try {
+        await api("/api/team-presets", { method: "POST", body: JSON.stringify({ name, workers }) });
+        nameRow.hidden = true;
+        nameField.value = "";
+        await refreshTeamPresets();
+      } catch (err) {
+        showToast(`保存团队预设失败：${err.message}`);
+      }
+    });
+  }
+
   function buildSimpleWorkflowYaml() {
     const plat = state.selectedPlatform;
     const chosenAgent = $("simple-agent-select").value;
@@ -508,32 +735,68 @@
     }
   }
 
+  function relativeTime(date) {
+    const minutes = Math.floor((Date.now() - date.getTime()) / 60000);
+    if (!Number.isFinite(minutes)) return "";
+    if (minutes < 1) return "刚刚";
+    if (minutes < 60) return `${minutes} 分钟前`;
+    if (minutes < 1440) return `${Math.floor(minutes / 60)} 小时前`;
+    return `${Math.floor(minutes / 1440)} 天前`;
+  }
+
+  async function deleteRun(run) {
+    if (!confirm(`确定删除「${run.workflow_name}」的任务记录？此操作无法撤销。`)) return;
+    try {
+      await api(`/api/runs/${encodeURIComponent(run.id)}`, { method: "DELETE" });
+      if (state.selectedRunId === run.id) await selectRun(null);
+      await refreshRunListOnly();
+    } catch (err) {
+      showToast(`删除失败：${err.message}`);
+    }
+  }
+
   function renderRunList() {
     const ul = $("run-list");
-    ul.innerHTML = "";
-    if (!state.runs.length) {
-      const li = document.createElement("li");
-      li.className = "panel-hint";
-      li.style.padding = "8px";
-      li.textContent = "还没有任务，点上方「发起新任务」试试";
-      ul.appendChild(li);
-      return;
-    }
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const yesterday = new Date(today);
+    yesterday.setDate(today.getDate() - 1);
+    const groups = { 待确认: [], 今天: [], 昨天: [], 更早: [] };
     for (const run of state.runs) {
-      const li = document.createElement("li");
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `run-item${run.id === state.selectedRunId ? " active" : ""}`;
-      btn.innerHTML = `
-        <div class="run-item-top">
-          <span class="run-item-name">${escapeHtml(run.workflow_name)}</span>
-          <span class="badge ${escapeHtml(run.status)}">${escapeHtml(labelStatus(run.status))}</span>
-        </div>
-        <div class="run-item-id">${escapeHtml(run.id)}</div>
-      `;
-      btn.addEventListener("click", () => selectRun(run.id));
-      li.appendChild(btn);
-      ul.appendChild(li);
+      const date = new Date(run.updated_at || run.created_at || run.started_at);
+      const group = run.status === "waiting_approval" ? "待确认"
+        : date >= today ? "今天" : date >= yesterday ? "昨天" : "更早";
+      groups[group].push({ run, date });
+    }
+    const fragment = document.createDocumentFragment();
+    if (!state.runs.length) fragment.append(element("li", "暂无符合条件的任务", "panel-hint"));
+    for (const [name, entries] of Object.entries(groups)) {
+      if (!entries.length) continue;
+      fragment.append(element("li", name, "run-group"));
+      for (const { run, date } of entries) {
+        const active = run.id === state.selectedRunId;
+        const item = element("li", null, active ? "run-item active" : "run-item");
+        item.dataset.id = run.id;
+        const button = actionButton("", () => selectRun(run.id), "run-select");
+        button.setAttribute("aria-current", String(active));
+        const top = element("span", null, "run-item-top");
+        top.append(element("span", run.workflow_name, "run-item-name"),
+          element("span", labelStatus(run.status), `badge ${run.status}`));
+        const meta = [relativeTime(date), run.current_node_id].filter(Boolean).join(" · ");
+        button.append(top, element("span", meta, "run-item-meta"));
+        const actions = element("span", null, "run-actions");
+        actions.append(actionButton("复制 ID", () => copyText(run.id)), actionButton("删除", () => deleteRun(run)));
+        item.append(button, actions);
+        fragment.append(item);
+      }
+    }
+    const focused = document.activeElement;
+    const row = focused?.closest(".run-item");
+    const index = row ? [...row.querySelectorAll("button")].indexOf(focused) : -1;
+    ul.replaceChildren(fragment);
+    if (index >= 0) {
+      const next = [...ul.children].find((li) => li.dataset.id === row.dataset.id);
+      next?.querySelectorAll("button")[index]?.focus({ preventScroll: true });
     }
   }
 
@@ -550,6 +813,8 @@
       const pending = summary.approvals.find((a) => a.status === "pending");
       if (pending) map[pending.node_id] = "waiting_approval";
     }
+    const current = summary.run.current_node_id;
+    if (current && summary.run.status === "running" && !map[current]) map[current] = "running";
     return map;
   }
 
@@ -663,6 +928,10 @@
     });
 
     const statusMap = buildNodeStatusMap(summary);
+    const graphKey = JSON.stringify([summary.run.id, nodes, displayLabels, statusMap]);
+    if (state.graphKey === graphKey) return;
+    state.graphKey = graphKey;
+    const focusedNode = stage.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null;
     const strokeColors = {
       succeeded: "var(--ok)",
       running: "var(--accent)",
@@ -694,7 +963,7 @@
         const stroke = strokeColors[st] || "var(--border)";
         const typeLabel = labelType(nodes[id].type || "node");
         return `
-          <g class="dag-node" data-node-id="${escapeHtml(id)}" transform="translate(${p.x},${p.y})">
+          <g class="dag-node${st === "running" ? " is-running" : ""}" role="button" tabindex="0" data-node-id="${escapeHtml(id)}" transform="translate(${p.x},${p.y})">
             <rect width="${boxW}" height="${boxH}" rx="10" fill="var(--bg-elevated)" stroke="${stroke}" stroke-width="1.8" />
             <text x="12" y="23" fill="var(--text-primary)" font-size="12" font-weight="600">${escapeHtml((displayLabels[id] || id).slice(0, 19))}</text>
             <text x="12" y="41" fill="var(--text-secondary)" font-size="11">${escapeHtml(typeLabel)} · ${escapeHtml(labelStatus(st))}</text>
@@ -703,9 +972,16 @@
       })
       .join("");
 
-    stage.innerHTML = `<svg width="${Math.max(maxX, 420)}" height="${Math.max(maxY, 96)}" role="img" aria-label="任务流程图">${edgeSvg}${nodeSvg}</svg>`;
+    stage.innerHTML = `<svg width="${Math.max(maxX, 420)}" height="${Math.max(maxY, 96)}" role="group" aria-label="任务流程图">${edgeSvg}${nodeSvg}</svg>`;
     stage.querySelectorAll(".dag-node").forEach((el) => {
+      if (focusedNode === el.dataset.nodeId) el.focus({ preventScroll: true });
       el.addEventListener("click", () => inspectNode(el.dataset.nodeId));
+      el.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          inspectNode(el.dataset.nodeId);
+        }
+      });
     });
   }
 
@@ -727,6 +1003,9 @@
       }
       if (typeof out.stdout === "string" && out.stdout.trim()) return out.stdout.trim();
       if (typeof out.content === "string" && out.content.trim()) return out.content.trim();
+      for (const key of ["final_result", "final_answer", "answer", "text", "result", "summary"]) {
+        if (typeof out[key] === "string" && out[key].trim()) return out[key].trim();
+      }
       if (out.path && out.bytes != null) return `已写入文件：${out.path}（${out.bytes} 字节）`;
       if (out.fs_restore) return `已撤销文件改动：${out.fs_restore.restored}（${out.fs_restore.action}）`;
     }
@@ -743,7 +1022,7 @@
     const nodeSpec = summary.run.workflow_snapshot?.nodes?.[nodeId] || {};
     const latest = nodeAttempts[nodeAttempts.length - 1];
     $("inspector-title").textContent = `步骤结果：${nodeId}`;
-    $("inspector-readable").textContent = summarizeOutput(latest);
+    renderMarkdown($("inspector-readable"), summarizeOutput(latest));
     $("inspector-body").textContent = JSON.stringify({ spec: nodeSpec, attempts: nodeAttempts }, null, 2);
     $("btn-fork-node").hidden = !summary.run.workflow_snapshot?.nodes?.[nodeId];
     $("inspector-panel").hidden = false;
@@ -772,128 +1051,308 @@
         state.inspectedNodeId = null;
         $("btn-fork-node").hidden = true;
         $("inspector-title").textContent = `${att.node_id} · 第 ${att.attempt_no} 次${labelKind(att.kind)}`;
-        $("inspector-readable").textContent = summarizeOutput(att);
+        setView("dag", true);
+        renderMarkdown($("inspector-readable"), summarizeOutput(att));
         $("inspector-body").textContent = JSON.stringify(att, null, 2);
         $("inspector-panel").hidden = false;
+        $("inspector-panel").scrollIntoView({ block: "nearest" });
       });
       tbody.appendChild(tr);
     }
   }
 
+  const views = ["result", "dag", "timeline"];
+  const terminal = new Set(["succeeded", "failed", "cancelled", "rolled_back", "interrupted"]);
+  const ticking = new Set(["running", "rolling_back"]);
+
+  function setView(view, manual = false) {
+    state.activeView = view;
+    if (manual) state.manualView = true;
+    for (const name of views) {
+      const tab = $(`vtab-${name}`);
+      tab.setAttribute("aria-selected", String(name === view));
+      tab.tabIndex = name === view ? 0 : -1;
+      $(`vpane-${name}`).hidden = name !== view;
+    }
+    const summary = state.selectedSummary;
+    if (!summary) return;
+    const showFailure = view === "result" && terminal.has(summary.run.status);
+    $("detail-error").hidden = !summary.run.error || showFailure;
+    $("guide-banner").hidden = !$("guide-banner").textContent || (showFailure && summary.run.status === "rolled_back");
+    if (view === "result") renderResult(summary);
+    if (view === "timeline") renderAttempts(summary);
+    if (view === "dag") {
+      renderDag(summary);
+      if (state.inspectedNodeId && !$("inspector-panel").hidden) inspectNode(state.inspectedNodeId);
+    }
+  }
+
+  function latestWorkers(summary) {
+    const workers = new Map();
+    const nodes = summary.run.workflow_snapshot?.nodes || {};
+    for (const attempt of summary.attempts) {
+      const [parent, worker] = attempt.node_id.split("::worker::");
+      if (worker && nodes[parent]?.type === "auto_team" && attempt.kind !== "compensate") {
+        workers.set(attempt.node_id, attempt);
+      }
+    }
+    return [...workers.values()];
+  }
+
+  function recoveryMessage(summary) {
+    const info = summary.rollback_summary;
+    if (!info) return "暂无回滚记录，请核对工作目录和外部工具的改动。";
+    const describe = (items) => {
+      if (!Array.isArray(items)) return items ?? "未记录";
+      if (!items.length) return "无";
+      return items.map((item) => typeof item === "string" ? item
+        : item.path || item.node_id || JSON.stringify(item)).join("、");
+    };
+    return [
+      `已恢复文件：${describe(info.restored_files)}`,
+      `已补偿步骤：${describe(info.compensated_steps)}`,
+      `外部步骤（需自行核对）：${describe(info.external_steps)}`,
+    ].join("\n");
+  }
+
+  function renderResult(summary) {
+    const { run, attempts } = summary;
+    const unsuccessful = terminal.has(run.status) && run.status !== "succeeded";
+    const failure = $("result-failure");
+    failure.hidden = !unsuccessful;
+    if (unsuccessful) {
+      const retry = !$("btn-retry-workers").hidden ? "。可在上方重试失败子任务" : "";
+      failure.textContent = `${run.error || labelStatus(run.status)}${retry}\n${recoveryMessage(summary)}`;
+    }
+
+    const last = [...attempts].reverse().find((a) =>
+      a.kind !== "compensate" && a.status === "succeeded" && a.output != null &&
+      !a.node_id.includes("::worker::") && !a.node_id.endsWith("::plan"));
+    const output = summary.final_result ?? summary.final_summary ?? run.final_result
+      ?? run.context?.final_summary ?? (run.status === "succeeded" ? last?.output : null);
+    const ready = run.status === "succeeded" || unsuccessful;
+    const content = ready && output != null ? summarizeOutput({ output }) : "";
+    $("btn-copy-result").disabled = !content;
+    const placeholder = ready ? "暂无可显示的最终结果。" : "任务完成后，最终结果将显示在这里。";
+    if (state.resultText !== content || (!content && $("result-markdown").textContent !== placeholder)) {
+      state.resultText = content;
+      renderMarkdown($("result-markdown"), content || placeholder);
+    }
+    $("result-json").textContent = JSON.stringify(output ?? last?.output ?? run.context ?? {}, null, 2);
+    const container = $("result-workers");
+    const opened = new Set([...container.querySelectorAll("details[open]")].map((d) => d.dataset.worker));
+    container.replaceChildren();
+    for (const worker of latestWorkers(summary)) {
+      const details = element("details");
+      details.dataset.worker = worker.node_id;
+      details.open = opened.has(worker.node_id);
+      const title = worker.node_id.split("::worker::").pop();
+      const body = element("div", null, "markdown-body");
+      renderMarkdown(body, summarizeOutput(worker));
+      details.append(element("summary", `子任务 ${title} · ${labelStatus(worker.status)}`), body);
+      container.append(details);
+    }
+  }
+
+  function formatDuration(ms) {
+    if (ms < 1000) return `${Math.round(ms)} ms`;
+    const seconds = Math.floor(ms / 1000);
+    if (seconds < 60) return `${seconds} 秒`;
+    const hours = Math.floor(seconds / 3600);
+    return `${hours ? hours + " 小时 " : ""}${Math.floor(seconds / 60) % 60} 分 ${seconds % 60} 秒`;
+  }
+
+  function updateElapsed() {
+    const summary = state.selectedSummary;
+    if (!summary) return;
+    const { timing = {}, metrics = {}, run } = summary;
+    const active = ticking.has(run.status);
+    const start = Date.parse(run.started_at || run.created_at);
+    const end = active ? state.snapshotTime : Date.parse(run.finished_at || run.updated_at);
+    const base = timing.wall_duration_ms ?? (end - start);
+    const wall = Math.max(0, base + (active ? Date.now() - state.snapshotTime : 0));
+    const cumulative = timing.cumulative_duration_ms ?? metrics.total_duration_ms ?? 0;
+    $("metric-duration").textContent = Number.isFinite(wall) ? formatDuration(wall) : "—";
+    $("duration-hint").textContent = cumulative > wall * 1.15 ? `并行累计 ${formatDuration(cumulative)}` : "";
+  }
+
+  function renderLogs(summary) {
+    const logs = summary.live_logs || [];
+    const pre = $("live-log-body");
+    const follow = pre.scrollHeight - pre.clientHeight - pre.scrollTop < 24;
+    const format = (entry) => {
+      if (typeof entry === "string") return entry;
+      if (Array.isArray(entry)) return entry.map(format).join("\n");
+      const message = entry?.text ?? entry?.line ?? entry?.message ?? entry?.content ?? entry?.chunk;
+      return message == null ? JSON.stringify(entry) : [entry.node_id, message].filter(Boolean).join("  ");
+    };
+    const text = typeof logs === "string" || Array.isArray(logs) ? format(logs)
+      : Object.entries(logs).map(([step, lines]) => `[${step}]\n${format(lines)}`).join("\n");
+    $("live-step").textContent = summary.run.current_node_id || labelStatus(summary.run.status);
+    $("btn-copy-log").disabled = !text;
+    if (text && !state.logsOpened && ticking.has(summary.run.status)) {
+      $("live-console").open = true;
+      state.logsOpened = true;
+    }
+    const visibleText = text || "等待输出…";
+    if (pre.textContent !== visibleText) {
+      pre.textContent = visibleText;
+      if (follow) pre.scrollTop = pre.scrollHeight;
+    }
+  }
+
   function renderDetail(summary) {
+    const previous = state.selectedSummary?.run.status;
+    state.selectedSummary = summary;
+    state.snapshotTime = Date.now();
     $("empty-state").hidden = true;
     $("run-detail").hidden = false;
-
-    const { run, metrics, approvals } = summary;
-    const statusBadge = $("detail-status");
-    statusBadge.textContent = labelStatus(run.status);
-    statusBadge.className = `badge ${run.status}`;
-    $("detail-run-id").textContent = run.id;
+    const { run, metrics = {}, approvals } = summary;
+    $("detail-status").textContent = labelStatus(run.status);
+    $("detail-status").className = `badge ${run.status}`;
+    $("btn-copy-run-id").title = run.id;
     $("detail-workflow-name").textContent = run.workflow_name;
-
-    // Plain-language next-action guide banner
+    const pending = approvals.find((a) => a.status === "pending");
+    const waiting = run.status === "waiting_approval" && pending;
+    const resumable = run.status === "interrupted" ||
+      (["running", "pending", "rolling_back"].includes(run.status) && run.owner_pid == null);
     const guide = $("guide-banner");
-    const pendingApproval = approvals.find((a) => a.status === "pending");
-    if (run.status === "waiting_approval" && pendingApproval) {
-      guide.textContent = `⏸ 任务已安全暂停，正在等你确认：「${pendingApproval.action_summary}」——请点右上角「去确认这一步」。`;
-      guide.hidden = false;
-    } else if (run.status === "running" && run.owner_pid == null) {
-      guide.textContent = "🔄 检测到任务曾中途停止，已自动保存断点——点右上角「从断点继续跑」，前面完成的步骤不会重跑。";
-      guide.hidden = false;
-    } else if (run.status === "rolled_back") {
-      guide.textContent = "↩️ 任务未完成，但系统已按记录自动撤销前面改动过的文件，工作区已恢复原状。";
-      guide.hidden = false;
-    } else {
-      guide.hidden = true;
-    }
+    guide.textContent = waiting ? `等待确认 · ${pending.action_summary}`
+      : resumable ? "任务已保存断点，可从断点继续跑。"
+      : run.status === "rolled_back" ? recoveryMessage(summary) : "";
+    guide.hidden = !guide.textContent;
+    $("detail-error").hidden = !run.error;
+    $("detail-error").textContent = run.error || "";
 
-    const errEl = $("detail-error");
-    if (run.error) {
-      errEl.textContent = `错误说明：${run.error}`;
-      errEl.hidden = false;
-    } else {
-      errEl.hidden = true;
-    }
-
-    $("metric-current-node").textContent = run.current_node_id || "全部完成";
-    $("metric-duration").textContent = `${metrics.total_duration_ms || 0} ms`;
-    $("metric-tokens").textContent = `${metrics.total_tokens || 0}`;
-    const tiers = Object.entries(metrics.tier_counts || {});
-    $("metric-tiers").textContent = tiers.length
-      ? tiers.map(([k, v]) => `${k.replace("harness:", "")}×${v}`).join(" / ")
-      : "本地安全沙盒";
-
-    $("btn-open-approval").hidden = !(run.status === "waiting_approval" && pendingApproval);
-    $("btn-resume").hidden = !["running", "pending", "rolling_back"].includes(run.status);
-
-    renderDag(summary);
-    renderAttempts(summary);
+    $("metric-current-node").textContent = run.current_node_id || labelStatus(run.status);
+    $("metric-current-node").title = $("metric-current-node").textContent;
+    updateElapsed();
+    $("metric-tokens").textContent = (metrics.total_tokens || 0).toLocaleString();
+    const tiers = Object.keys(metrics.tier_counts || {}).map((t) => t.replace(/^harness:/, ""));
+    const models = summary.attempts.map((a) => a.model_name).filter(Boolean);
+    const executors = [...new Set([...tiers, ...models])].join(" / ") || "本地沙盒";
+    $("metric-tiers").textContent = executors;
+    $("metric-tiers").title = executors;
+    $("btn-open-approval").hidden = !waiting;
+    $("btn-resume").hidden = !resumable;
+    $("btn-stop").hidden = !["pending", "running", "waiting_approval"].includes(run.status);
+    $("btn-retry-workers").hidden = !["failed", "cancelled"].includes(run.status) ||
+      !latestWorkers(summary).some((a) => ["failed", "interrupted"].includes(a.status));
+    renderLogs(summary);
+    const defaultView = terminal.has(run.status) ? "result" : "dag";
+    setView(!state.manualView && previous !== run.status ? defaultView : state.activeView || defaultView);
   }
 
   function closeEventStream() {
-    if (state.eventSource) {
-      state.eventSource.close();
-      state.eventSource = null;
-    }
+    clearTimeout(state.reconnectTimer);
+    state.eventSource?.close();
+    state.eventSource = null;
     $("sse-badge").hidden = true;
   }
 
-  function subscribeRunStream(runId) {
-    closeEventStream();
+  function subscribeRunStream(runId, seq, delay = 1000) {
+    if (seq !== state.selectSeq || state.selectedRunId !== runId || terminal.has(state.selectedSummary?.run.status)) return;
     if (typeof EventSource === "undefined") return;
     const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
     state.eventSource = es;
-    $("sse-badge").hidden = false;
-
-    es.addEventListener("snapshot", (ev) => {
-      if (state.selectedRunId !== runId) return;
+    const current = () => state.eventSource === es && state.selectSeq === seq;
+    const badge = $("sse-badge");
+    const reconnect = () => {
+      if (!current()) return;
+      closeEventStream();
+      if (terminal.has(state.selectedSummary?.run.status)) return;
+      badge.hidden = false;
+      badge.textContent = "重连中…";
+      state.reconnectTimer = setTimeout(() => subscribeRunStream(runId, seq, Math.min(delay * 2, 8000)), delay);
+    };
+    es.onopen = () => {
+      if (!current()) return;
+      badge.hidden = false;
+      badge.textContent = "实时同步中";
+    };
+    es.addEventListener("snapshot", (event) => {
+      if (!current()) return;
+      let snapshot;
       try {
-        state.selectedSummary = JSON.parse(ev.data);
-        renderDetail(state.selectedSummary);
-        refreshRunListOnly().catch(() => {});
+        snapshot = JSON.parse(event.data);
       } catch {
-        // ignore
+        return reconnect();
+      }
+      if (snapshot.run?.id !== runId) return;
+      const previous = state.selectedSummary?.run;
+      if (previous?.updated_at !== snapshot.run.updated_at || previous?.status !== snapshot.run.status) delay = 1000;
+      renderDetail(snapshot);
+      if (terminal.has(snapshot.run.status)) closeEventStream();
+      if (previous?.status !== snapshot.run.status || previous?.current_node_id !== snapshot.run.current_node_id) {
+        refreshRunListOnly().catch(() => {});
       }
     });
-    es.addEventListener("done", () => {
-      closeEventStream();
-      refreshRunListOnly().catch(() => {});
-    });
-    es.onerror = () => closeEventStream();
+    es.addEventListener("done", reconnect);
+    es.onerror = reconnect;
   }
 
   async function refreshRunListOnly() {
-    const data = await api("/api/runs");
+    const seq = ++state.listSeq;
+    const params = new URLSearchParams({ limit: "60", q: $("run-search").value.trim(), status: state.filter });
+    const data = await api(`/api/runs?${params}`);
+    if (seq !== state.listSeq) return;
     state.runs = data.runs || [];
     renderRunList();
   }
 
   async function refreshRuns() {
-    await refreshRunListOnly();
-    if (state.selectedRunId) {
-      await loadSelectedRun();
-    } else if (state.runs.length && !$("run-detail").hidden) {
-      await selectRun(state.runs[0].id);
-    }
-  }
-
-  async function loadSelectedRun() {
-    if (!state.selectedRunId) return;
-    try {
-      state.selectedSummary = await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}`);
-      renderDetail(state.selectedSummary);
-    } catch {
-      // ignore
-    }
+    const id = state.selectedRunId;
+    await Promise.all([refreshRunListOnly(), id && selectRun(id)]);
   }
 
   async function selectRun(runId) {
-    state.selectedRunId = runId;
-    state.inspectedNodeId = null;
-    $("inspector-panel").hidden = true;
-    renderRunList();
-    await loadSelectedRun();
-    subscribeRunStream(runId);
+    const seq = ++state.selectSeq;
+    closeEventStream();
+    if (state.selectedRunId !== runId) {
+      state.selectedRunId = runId;
+      state.selectedSummary = null;
+      state.inspectedNodeId = null;
+      state.graphKey = null;
+      state.activeView = null;
+      state.manualView = false;
+      state.logsOpened = false;
+      state.resultText = "";
+      $("inspector-panel").hidden = true;
+      $("run-detail").hidden = true;
+      $("empty-state").hidden = Boolean(runId);
+      $("result-workers").replaceChildren();
+      $("result-raw").open = false;
+      $("live-console").open = false;
+      $("live-log-body").textContent = "";
+      $("workspace").scrollTop = 0;
+      renderRunList();
+    }
+    if (!runId) return;
+    try {
+      const summary = await api(`/api/runs/${encodeURIComponent(runId)}`);
+      if (seq !== state.selectSeq || summary.run.id !== runId) return;
+      renderDetail(summary);
+      subscribeRunStream(runId, seq);
+    } catch (err) {
+      if (seq !== state.selectSeq) return;
+      $("empty-state").hidden = !!state.selectedSummary;
+      showToast(`读取任务失败：${err.message}`);
+    }
+  }
+
+  async function runAction(action, message, body) {
+    const id = state.selectedRunId;
+    const seq = state.selectSeq;
+    if (!id) return;
+    try {
+      await api(`/api/runs/${encodeURIComponent(id)}/${action}`, { method: "POST", body: JSON.stringify(body) });
+      if (seq !== state.selectSeq) return;
+      showToast(message);
+      await selectRun(id);
+      refreshRunListOnly().catch(() => {});
+    } catch (err) {
+      showToast(`操作失败：${err.message}`);
+    }
   }
 
   function installDialogClosedByFallback() {
@@ -1007,6 +1466,7 @@
         let customId = null;
         if (state.activeCreateTab === "simple") {
           yamlText = buildSimpleWorkflowYaml();
+          rememberWorkspace($("simple-workspace").value.trim() || state.workspaceRoot);
         } else if (state.activeCreateTab === "preset") {
           const found = state.presets.find((p) => p.id === $("preset-select").value);
           yamlText = found ? found.yaml : $("workflow-yaml").value;
@@ -1033,6 +1493,19 @@
     $("btn-open-approval").addEventListener("click", () => {
       const pending = state.selectedSummary?.approvals?.find((a) => a.status === "pending");
       if (!pending) return;
+      const { run } = state.selectedSummary;
+      const workflow = run.workflow_snapshot || {};
+      const node = workflow.nodes?.[pending.node_id.split("::")[0]] || {};
+      const executor = node.harness || node.planner_harness || node.model || labelType(node.type) || pending.node_id;
+      const scope = workflow.rollback_on_failure === false ? "未启用失败自动回滚"
+        : workflow.rollback_on_failure === true ? "失败时仅回滚有记录的沙盒操作和可补偿步骤" : "回滚范围以工作流记录为准";
+      $("approval-meta-tags").replaceChildren(
+        element("span", `目录 · ${workflow.sandbox?.workspace_root || run.workspace_root || "未指定"}`, "badge"),
+        element("span", `执行者 · ${executor}`, "badge"),
+        element("span", `${scope}，外部 CLI 改动需自行核对`, "badge")
+      );
+      approvalDialog.dataset.run = run.id;
+      approvalDialog.dataset.node = pending.node_id;
       $("approval-node").textContent = pending.node_id;
       $("approval-summary").textContent = pending.action_summary;
       $("approval-comment").value = "";
@@ -1043,21 +1516,14 @@
       const choice = approvalDialog.returnValue;
       approvalDialog.returnValue = "";
       if (choice !== "approve" && choice !== "reject") return;
-      if (!state.selectedRunId) return;
-      try {
-        await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/${choice}`, {
-          method: "POST",
-          body: JSON.stringify({
-            comment: $("approval-comment").value.trim() || null,
-            resume: true,
-          }),
-        });
-        showToast(choice === "approve" ? "已同意，任务继续执行中…" : "已拒绝，正在自动撤销前面的改动…");
-        subscribeRunStream(state.selectedRunId);
-        setTimeout(() => refreshRunListOnly().catch(() => {}), 250);
-      } catch (err) {
-        showToast(`操作失败：${err.message}`);
+      if (approvalDialog.dataset.run !== state.selectedRunId ||
+          !state.selectedSummary?.approvals.some((a) => a.status === "pending" && a.node_id === approvalDialog.dataset.node)) {
+        return showToast("待确认步骤已变更，请重新查看");
       }
+      await runAction(choice, choice === "approve" ? "已同意，任务继续执行中…" : "已拒绝，请查看执行记录和回滚详情", {
+        comment: $("approval-comment").value.trim() || null,
+        resume: true,
+      });
     });
 
     // Fork modal
@@ -1515,32 +1981,96 @@
     }
   }
 
-  async function boot() {
-    setupDialogs();
-    $("btn-refresh").addEventListener("click", () => refreshRuns().catch(() => {}));
+  function toggleSidebar() {
+    const collapsed = document.querySelector(".app-shell").classList.toggle("sidebar-collapsed");
+    $("btn-toggle-sidebar").setAttribute("aria-expanded", String(!collapsed));
+    if (collapsed) $("more-tools-menu").hidePopover?.();
+  }
+
+  function setupWorkbench() {
+    $("btn-toggle-sidebar").addEventListener("click", toggleSidebar);
+    let searchTimer;
+    $("run-search").addEventListener("input", () => {
+      ++state.listSeq;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => refreshRunListOnly().catch((err) => showToast(err.message)), 220);
+    });
+    const filters = $("run-filter-bar").querySelectorAll("button");
+    for (const filter of filters) {
+      filter.addEventListener("click", () => {
+        clearTimeout(searchTimer);
+        state.filter = filter.dataset.status;
+        for (const button of filters) button.setAttribute("aria-pressed", String(button === filter));
+        refreshRunListOnly().catch((err) => showToast(err.message));
+      });
+    }
+    for (const [i, name] of views.entries()) {
+      const tab = $(`vtab-${name}`);
+      tab.addEventListener("click", () => setView(name, true));
+      tab.addEventListener("keydown", (event) => {
+        const positions = { ArrowLeft: i + views.length - 1, ArrowRight: i + 1, Home: 0, End: views.length - 1 };
+        if (!Object.hasOwn(positions, event.key)) return;
+        event.preventDefault();
+        const next = views[positions[event.key] % views.length];
+        setView(next, true);
+        $(`vtab-${next}`).focus();
+      });
+    }
+    $("btn-copy-run-id").addEventListener("click", () => copyText(state.selectedRunId));
+    $("btn-copy-result").addEventListener("click", () => copyText(state.resultText));
+    $("btn-copy-log").addEventListener("click", (event) => {
+      event.preventDefault();
+      copyText($("live-log-body").textContent);
+    });
+    $("btn-stop").addEventListener("click", () => runAction("cancel", "已请求停止任务"));
+    $("btn-retry-workers").addEventListener("click", () => runAction("retry-workers", "已请求重试失败子任务"));
+    $("btn-resume").addEventListener("click", () => runAction("resume", "已请求从断点继续执行"));
+    $("btn-refresh").addEventListener("click", () => refreshRuns().catch((err) => showToast(err.message)));
     $("btn-close-inspector").addEventListener("click", () => { $("inspector-panel").hidden = true; });
-    $("btn-sigkill-demo").addEventListener("click", triggerSigkillDemo);
+    $("btn-sigkill-demo").addEventListener("click", () => {
+      $("more-tools-menu").hidePopover?.();
+      triggerSigkillDemo();
+    });
     $("btn-empty-sigkill").addEventListener("click", triggerSigkillDemo);
-    $("btn-resume").addEventListener("click", async () => {
-      if (!state.selectedRunId) return;
-      try {
-        await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/resume`, { method: "POST" });
-        showToast("已从断点继续执行…");
-        subscribeRunStream(state.selectedRunId);
-        setTimeout(() => refreshRunListOnly().catch(() => {}), 250);
-      } catch (err) {
-        showToast(`继续执行失败：${err.message}`);
+    document.addEventListener("keydown", (event) => {
+      if (!event.metaKey || event.altKey || event.ctrlKey || event.isComposing) return;
+      const key = event.key.toLowerCase();
+      const dialogs = document.querySelectorAll("dialog[open]");
+      const dialog = dialogs[dialogs.length - 1];
+      if (dialog && key === "enter") {
+        event.preventDefault();
+        if (!event.repeat) dialog.querySelector("form").requestSubmit(dialog.querySelector("button[type=submit].btn-primary"));
+      } else if (!dialog && ["n", "k", "\\"].includes(key)) {
+        event.preventDefault();
+        if (event.repeat) return;
+        if (key === "n") $("btn-new-run").click();
+        if (key === "\\") toggleSidebar();
+        if (key === "k") {
+          if ($("btn-toggle-sidebar").getAttribute("aria-expanded") === "false") toggleSidebar();
+          $("run-search").focus();
+          $("run-search").select();
+        }
       }
     });
+    setInterval(() => {
+      if (ticking.has(state.selectedSummary?.run.status)) updateElapsed();
+    }, 1000);
+  }
 
-    const [health, presetsData, harnessesData, providersData, ollamaData] = await Promise.all([
+  async function boot() {
+    setupDialogs();
+    setupWorkspaceAndTeams();
+    setupWorkbench();
+    refreshTeamPresets().catch((err) => showToast(`无法读取团队预设：${err.message}`));
+    const [health, presetsData, harnessesData, providersData, ollamaData, prefs] = await Promise.all([
       api("/api/health"),
       api("/api/presets"),
       api("/api/harnesses").catch(() => ({ harnesses: [], summary: {} })),
       api("/api/providers").catch(() => ({ models: {} })),
       api("/api/providers/ollama").catch(() => ({ models: [] })),
+      api("/api/ui-prefs").catch(() => ({})),
     ]);
-    state.workspaceRoot = health.workspace_root || ".";
+    state.workspaceRoot = prefs.last_workspace || prefs.prefs?.last_workspace || health.workspace_root || ".";
     state.harnesses = harnessesData.harnesses || [];
     state.customAgents = harnessesData.custom_agents || [];
     state.providers = providersData.models || {};

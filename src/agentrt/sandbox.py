@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import codecs
+import io
 import json
 import os
 import re
@@ -10,10 +12,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .schema import OutputValidationError, SandboxSpec, validate_output_schema
 
@@ -36,6 +40,15 @@ def harness_search_path(home_dir: Path, path_env: str | None = None) -> str:
     path = os.environ.get("PATH", "") if path_env is None else path_env
     dirs = [path, str(home_dir / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
     return os.pathsep.join(filter(None, dirs))
+
+
+class RunCancelledError(RuntimeError):
+    pass
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise RunCancelledError("Run cancelled by operator")
 
 
 class SandboxViolationError(PermissionError):
@@ -129,15 +142,20 @@ class ToolSandbox:
         timeout_sec: float | None = None,
         output_schema: dict[str, Any] | None = None,
         capture_rollback: bool = True,
+        on_snapshot: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        on_output: Callable[[str], None] | None = None,
     ) -> ToolResult:
+        _check_cancelled(cancel_event)
+        hooks = dict(on_snapshot=on_snapshot, cancel_event=cancel_event, on_output=on_output)
         if tool == "fs_read":
             result = self._fs_read(args)
         elif tool == "fs_write":
-            result = self._fs_write(args, capture_rollback=capture_rollback)
+            result = self._fs_write(args, capture_rollback=capture_rollback, **hooks)
         elif tool == "fs_delete":
-            result = self._fs_delete(args, capture_rollback=capture_rollback)
+            result = self._fs_delete(args, capture_rollback=capture_rollback, **hooks)
         elif tool == "exec":
-            result = self._exec(args, timeout_sec=timeout_sec)
+            result = self._exec(args, timeout_sec=timeout_sec, **hooks)
         else:
             raise SandboxViolationError(f"Unknown sandbox tool '{tool}'")
 
@@ -151,7 +169,13 @@ class ToolSandbox:
         content = target.read_text(encoding="utf-8")
         return ToolResult(output={"path": rel_path, "content": content})
 
-    def _fs_write(self, args: dict[str, Any], *, capture_rollback: bool) -> ToolResult:
+    def _fs_write(
+        self, args: dict[str, Any], *, capture_rollback: bool,
+        on_snapshot: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        on_output: Callable[[str], None] | None = None,
+    ) -> ToolResult:
+        _check_cancelled(cancel_event)
         rel_path = str(args["path"])
         content = str(args.get("content", ""))
         append = bool(args.get("append", False))
@@ -159,6 +183,9 @@ class ToolSandbox:
         rollback_meta = (
             _snapshot_file(target, self.snapshot_dir, rel_path) if capture_rollback else None
         )
+        if rollback_meta is not None and on_snapshot is not None:
+            on_snapshot(rollback_meta)
+        _check_cancelled(cancel_event)
         if append and target.exists():
             existing = target.read_text(encoding="utf-8")
             _atomic_write_text(target, existing + content)
@@ -169,18 +196,33 @@ class ToolSandbox:
             rollback_meta=rollback_meta,
         )
 
-    def _fs_delete(self, args: dict[str, Any], *, capture_rollback: bool) -> ToolResult:
+    def _fs_delete(
+        self, args: dict[str, Any], *, capture_rollback: bool,
+        on_snapshot: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        on_output: Callable[[str], None] | None = None,
+    ) -> ToolResult:
+        _check_cancelled(cancel_event)
         rel_path = str(args["path"])
         target = resolve_safe_path(self.workspace_root, rel_path)
         rollback_meta = (
             _snapshot_file(target, self.snapshot_dir, rel_path) if capture_rollback else None
         )
+        if rollback_meta is not None and on_snapshot is not None:
+            on_snapshot(rollback_meta)
+        _check_cancelled(cancel_event)
         existed = target.exists()
         if existed:
             target.unlink()
         return ToolResult(output={"path": rel_path, "deleted": existed}, rollback_meta=rollback_meta)
 
-    def _exec(self, args: dict[str, Any], *, timeout_sec: float | None) -> ToolResult:
+    def _exec(
+        self, args: dict[str, Any], *, timeout_sec: float | None,
+        on_snapshot: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        on_output: Callable[[str], None] | None = None,
+    ) -> ToolResult:
+        _check_cancelled(cancel_event)
         cmd = args.get("cmd")
         if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) for c in cmd):
             raise SandboxViolationError("'exec' requires 'cmd' as a non-empty list of strings")
@@ -204,12 +246,19 @@ class ToolSandbox:
                 if k in self.spec.allowed_env:
                     safe_env[str(k)] = str(v)
 
-        return self._run_subprocess(cmd, safe_cwd, safe_env, timeout_sec, bool(args.get("parse_json")))
+        return self._run_subprocess(
+            cmd, safe_cwd, safe_env, timeout_sec, bool(args.get("parse_json")),
+            on_snapshot=on_snapshot, cancel_event=cancel_event, on_output=on_output,
+        )
 
     def execute_harness(
         self, cmd: list[str], *, cwd: str = ".", timeout_sec: float | None = None,
         output_schema: dict[str, Any] | None = None, parse_json: bool = False,
+        on_snapshot: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        on_output: Callable[[str], None] | None = None,
     ) -> ToolResult:
+        _check_cancelled(cancel_event)
         if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) for c in cmd):
             raise SandboxViolationError("Harness requires a non-empty list of strings")
         binary = Path(cmd[0]).absolute()
@@ -222,15 +271,22 @@ class ToolSandbox:
             and key in os.environ
         }
         safe_env["PATH"] = harness_search_path(Path.home())
-        result = self._run_subprocess([str(binary), *cmd[1:]], safe_cwd, safe_env, timeout_sec, parse_json)
+        result = self._run_subprocess(
+            [str(binary), *cmd[1:]], safe_cwd, safe_env, timeout_sec, parse_json,
+            on_snapshot=on_snapshot, cancel_event=cancel_event, on_output=on_output,
+        )
         if output_schema is not None:
             validate_output_schema(result.output, output_schema)
         return result
 
     def _run_subprocess(
         self, cmd: list[str], safe_cwd: Path, safe_env: dict[str, str],
-        timeout_sec: float | None, parse_json: bool = False,
+        timeout_sec: float | None, parse_json: bool = False, *,
+        on_snapshot: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        on_output: Callable[[str], None] | None = None,
     ) -> ToolResult:
+        _check_cancelled(cancel_event)
         effective_timeout = timeout_sec if timeout_sec is not None else self.spec.default_timeout_sec
         if (self.spec.os_isolation == "macos_seatbelt" and sys.platform == "darwin"
                 and shutil.which("sandbox-exec")):
@@ -243,52 +299,139 @@ class ToolSandbox:
                 profile += "\n(deny network*)"
             cmd = ["sandbox-exec", "-p", profile, *cmd]
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(safe_cwd),
-            env=safe_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=effective_timeout)
-        except subprocess.TimeoutExpired as exc:
-            self._kill_process_group(proc)
-            raise SandboxTimeoutError(
-                f"Command {cmd} timed out after {effective_timeout}s"
-            ) from exc
-
         limit = self.spec.max_output_bytes
+        buffers = [bytearray(), bytearray()]
+        truncated = [False, False]
+        errors: list[Exception] = []
+        log_lock = threading.Lock()
         log_path = None
-        if not parse_json and (len(stdout.encode()) > limit or len(stderr.encode()) > limit):
-            log_path = self.snapshot_dir / "logs" / f"{uuid.uuid4().hex}.log"
-            _atomic_write_text(log_path, redact_secrets(stdout + stderr))
+        log = None
+        prefixes = ["", ""]
+        # Preserve large JSON documents for validation without retaining raw output in RAM.
+        json_file = tempfile.SpooledTemporaryFile(max_size=limit) if parse_json else None
 
-            def truncate(stream: str) -> str:
-                marker = "\n...[truncated]"
-                data = stream.encode()
-                if len(data) <= limit:
-                    return stream
-                return data[:limit - len(marker)].decode(errors="ignore") + marker
+        def emit(index: int, chunk: str) -> None:
+            nonlocal log_path, log
+            if not chunk:
+                return
+            clean = redact_secrets(chunk)
+            with log_lock:
+                if log is None and truncated[index]:
+                    log_path = self.snapshot_dir / "logs" / f"{uuid.uuid4().hex}.log"
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log = log_path.open("w", encoding="utf-8")
+                    log.writelines(prefixes)
+                    prefixes.clear()
+                if log is None:
+                    prefixes[index] += clean
+                else:
+                    log.write(clean)
+                    log.flush()
+            if on_output is not None:
+                on_output(clean)
 
-            stdout, stderr = truncate(stdout), truncate(stderr)
-
-        if proc.returncode != 0:
-            log_hint = f" (full log: {log_path})" if log_path else ""
-            raise RuntimeError(
-                f"Command {cmd} exited with code {proc.returncode}: {stderr.strip() or stdout.strip()}{log_hint}"
-            )
-
-        parsed_json: Any = None
-        if parse_json:
+        def read_pipe(index: int, pipe: Any) -> None:
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            pending = ""
+            hiding = False
             try:
-                parsed_json = json.loads(stdout)
-            except json.JSONDecodeError as exc:
-                raise OutputValidationError(
-                    f"Command stdout is not valid JSON: {exc}"
-                ) from exc
+                with pipe:
+                    while data := pipe.read1(8192):
+                        if index == 0 and json_file is not None:
+                            json_file.write(data)
+                        room = limit - len(buffers[index])
+                        buffers[index].extend(data[:room])
+                        if len(data) > room:
+                            truncated[index] = True
+                        chunk = pending + decoder.decode(data)
+                        pending = ""
+                        # Hold possible credential prefixes across pipe reads. Once a
+                        # long token is masked, discard its continuation in bounded space.
+                        if hiding:
+                            chunk = re.sub(r"^[A-Za-z0-9._-]+", "", chunk)
+                            if not chunk:
+                                continue
+                            hiding = False
+                        tail = re.search(r"(?:sk-|ghp_|Bearer |AKIA)[A-Za-z0-9._-]*$|(?:s|sk|g|gh|ghp|B|Be|Bea|Bear|Beare|Bearer|A|AK|AKI)$", chunk)
+                        if tail:
+                            pending = tail.group()
+                            chunk = chunk[:tail.start()]
+                            if _SECRET.fullmatch(pending):
+                                chunk += "[REDACTED]"
+                                pending = ""
+                                hiding = True
+                            elif len(pending) > 128:
+                                chunk += pending
+                                pending = ""
+                        emit(index, chunk)
+                    emit(index, pending + decoder.decode(b"", final=True))
+            except Exception as exc:
+                errors.append(exc)
+
+        proc = subprocess.Popen(
+            cmd, cwd=str(safe_cwd), env=safe_env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True,
+        )
+        readers = []
+        deadline = time.monotonic() + effective_timeout
+        try:
+            pipes = (proc.stdout, proc.stderr)
+            if not all(isinstance(pipe, io.BufferedIOBase) for pipe in pipes):
+                # Process adapters without buffered pipes expose only communicate().
+                try:
+                    output = proc.communicate(timeout=effective_timeout)
+                except subprocess.TimeoutExpired as exc:
+                    raise SandboxTimeoutError(f"Command {cmd} timed out after {effective_timeout}s") from exc
+                pipes = tuple(io.BytesIO(part.encode() if isinstance(part, str) else part) for part in output)
+            readers = [threading.Thread(target=read_pipe, args=(i, pipe), daemon=True)
+                       for i, pipe in enumerate(pipes)]
+            for reader in readers:
+                reader.start()
+            while proc.poll() is None or any(reader.is_alive() for reader in readers):
+                _check_cancelled(cancel_event)
+                if errors:
+                    raise errors[0]
+                if time.monotonic() >= deadline:
+                    raise SandboxTimeoutError(f"Command {cmd} timed out after {effective_timeout}s")
+                if cancel_event is None:
+                    time.sleep(0.05)
+                else:
+                    cancel_event.wait(0.05)
+            _check_cancelled(cancel_event)
+            if errors:
+                raise errors[0]
+
+            def captured(index: int) -> str:
+                marker = b"\n...[truncated]"
+                data = buffers[index]
+                if truncated[index]:
+                    data = data[:max(0, limit - len(marker))] + marker[:limit]
+                return data.decode(errors="ignore")
+
+            stdout, stderr = captured(0), captured(1)
+            if proc.returncode != 0:
+                log_hint = f" (full log: {log_path})" if log_path else ""
+                raise RuntimeError(
+                    f"Command {cmd} exited with code {proc.returncode}: {stderr.strip() or stdout.strip()}{log_hint}"
+                )
+            if json_file is not None:
+                json_file.seek(0)
+                try:
+                    return ToolResult(output=json.load(json_file))
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    raise OutputValidationError(f"Command stdout is not valid JSON: {exc}") from exc
+        except BaseException:
+            if proc.poll() is None or any(reader.is_alive() for reader in readers):
+                self._kill_process_group(proc)
+            raise
+        finally:
+            for reader in readers:
+                if reader.ident is not None:
+                    reader.join(timeout=1)
+            if log is not None:
+                log.close()
+            if json_file is not None:
+                json_file.close()
 
         output: dict[str, Any] = {
             "returncode": proc.returncode,
@@ -297,28 +440,18 @@ class ToolSandbox:
         }
         if log_path:
             output.update(truncated=True, full_log_path=str(log_path))
-        if parse_json:
-            output["json"] = parsed_json
-            # Allow JSON schema validation directly on parsed JSON when parse_json is True
-            return ToolResult(output=parsed_json)
         return ToolResult(output=output)
 
     @staticmethod
-    def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        try:
-            proc.wait(timeout=0.5)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        try:
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            # Descendants may ignore SIGTERM even if the leader already exited.
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        try:
-            proc.communicate(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            pass
+        proc.wait(timeout=2.0)

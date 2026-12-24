@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ from .providers import (
     merge_default_models,
     save_provider_config,
 )
+from .sandbox import _atomic_write_text, redact_secrets
 from .schema import ModelEndpointSpec, WorkflowSpec
 from .store import RunLockedError, SQLiteStore
 
@@ -277,14 +279,61 @@ def _cli_command_prefix() -> list[str]:
     return [sys.executable, "-m", "agentrt.cli"]
 
 
+_settings_lock = threading.Lock()
+
+
+def ui_state(**changes: Any) -> dict[str, Any]:
+    path = Path(os.environ.get("AGENTRT_UI_STATE") or "~/.agentrt/ui_state.json").expanduser()
+    with _settings_lock:
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+        if changes:
+            state.update(changes)
+            _atomic_write_text(path, json.dumps(state, ensure_ascii=False))
+        return state
+
+
+class UIPreferences(BaseModel):
+    last_workspace: str
+
+
+def _load_team_presets(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or []
+    if not isinstance(data, list) or not all(isinstance(item, dict) and "id" in item for item in data):
+        raise HTTPException(status_code=500, detail="Invalid team presets file")
+    return data
+
+
 def create_app(db_path: str | Path) -> FastAPI:
     db_file = Path(db_path).expanduser().resolve()
     store = SQLiteStore(db_file)
-    engine = DurableEngine(store)
+    log_lock = threading.Lock()
+    logs: dict[str, deque[dict[str, Any]]] = {}
+    preset_path = Path(os.environ.get("AGENTRT_TEAM_PRESETS") or "~/.agentrt/team_presets.yaml").expanduser()
+
+    def on_log(run_id: str, node_id: str, chunk: str) -> None:
+        limit = 24 * 1024
+        text = redact_secrets(chunk).encode()[-limit:].decode(errors="ignore")
+        with log_lock:
+            entries = logs.setdefault(run_id, deque(maxlen=160))
+            seq = entries[-1]["seq"] + 1 if entries else 1
+            entries.append({"seq": seq, "node_id": node_id, "text": text})
+            size = sum(len(item["text"].encode()) for item in entries)
+            while size > limit:
+                size -= len(entries.popleft()["text"].encode())
+
+    engine = DurableEngine(store, on_log=on_log)
     ui_dir = _resolve_ui_dir()
     workspace_root = _default_workspace(db_file)
 
     app = FastAPI(title="AgentRT Desktop Console", version=__version__)
+    app.state.engine = engine
     if ui_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(ui_dir)), name="assets")
 
@@ -309,35 +358,96 @@ def create_app(db_path: str | Path) -> FastAPI:
     def presets() -> dict[str, Any]:
         return {"presets": _build_presets(workspace_root)}
 
+    @app.get("/api/team-presets")
+    def team_presets() -> dict[str, Any]:
+        with _settings_lock:
+            return {"presets": _load_team_presets(preset_path)}
+
+    @app.post("/api/team-presets")
+    def save_team_preset(req: dict[str, Any]) -> dict[str, Any]:
+        name = req.get("name") or req.get("title")
+        if not isinstance(name, str) or not name.strip():
+            raise HTTPException(status_code=400, detail="Preset name required")
+        preset_id = req.get("id") or f"team_{uuid.uuid4().hex[:12]}"
+        if not isinstance(preset_id, str) or "/" in preset_id or not preset_id.strip():
+            raise HTTPException(status_code=400, detail="Invalid preset id")
+        preset = {**req, "id": preset_id, "name": name.strip()}
+        with _settings_lock:
+            items = [p for p in _load_team_presets(preset_path) if p["id"] != preset_id]
+            items.append(preset)
+            _atomic_write_text(preset_path, yaml.safe_dump(items, allow_unicode=True, sort_keys=False))
+        return {"preset": preset}
+
+    @app.delete("/api/team-presets/{preset_id}")
+    def remove_team_preset(preset_id: str) -> dict[str, Any]:
+        with _settings_lock:
+            items = _load_team_presets(preset_path)
+            remaining = [p for p in items if p["id"] != preset_id]
+            if len(items) == len(remaining):
+                raise HTTPException(status_code=404, detail="Preset not found")
+            _atomic_write_text(preset_path, yaml.safe_dump(remaining, allow_unicode=True, sort_keys=False))
+        return {"deleted": True, "id": preset_id}
+
+    @app.get("/api/ui-prefs")
+    def get_ui_prefs() -> dict[str, Any]:
+        return {"last_workspace": ui_state().get("last_workspace", "")}
+
+    @app.put("/api/ui-prefs")
+    def save_ui_prefs(req: UIPreferences) -> dict[str, Any]:
+        ui_state(last_workspace=req.last_workspace)
+        return req.model_dump()
+
     @app.get("/api/runs")
-    def list_runs(limit: int = 40) -> dict[str, Any]:
-        runs = store.list_runs(limit=limit)
-        items = []
-        for row in runs:
-            summary = store.get_run_summary(row["id"])
-            items.append(
-                {
-                    "id": row["id"],
-                    "workflow_name": row["workflow_name"],
-                    "status": row["status"],
-                    "current_node_id": row["current_node_id"],
-                    "updated_at": row["updated_at"],
-                    "metrics": summary["metrics"] if summary else {},
-                }
-            )
-        return {"runs": items}
+    def list_runs(
+        limit: int = 40, offset: int = 0, q: str | None = None, status: str | None = None,
+    ) -> dict[str, Any]:
+        items, total = store.list_runs_summary(limit=limit, offset=offset, q=q, status=status)
+        return {"runs": items, "total": total}
+
+    @app.delete("/api/runs/{run_id}")
+    def delete_run(run_id: str) -> dict[str, Any]:
+        try:
+            if run_id in engine.active_run_ids():
+                raise RunLockedError(f"Run '{run_id}' is active")
+            if not store.delete_run(run_id):
+                raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        except RunLockedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        with log_lock:
+            logs.pop(run_id, None)
+        return {"deleted": True, "id": run_id}
+
+    @app.post("/api/runs/{run_id}/cancel")
+    def cancel_run(run_id: str) -> dict[str, Any]:
+        try:
+            return engine.cancel(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/runs/{run_id}/retry-workers")
+    def retry_workers(run_id: str) -> dict[str, Any]:
+        try:
+            engine.validate_worker_retry(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (RunLockedError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _run_in_background(run_id, retry_workers=True)
+        return {"run_id": run_id, "status": "running"}
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:
         summary = store.get_run_summary(run_id)
         if summary is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        with log_lock:
+            summary["live_logs"] = list(logs.get(run_id, ()))
         return summary
 
-    def _run_in_background(run_id: str) -> None:
+    def _run_in_background(run_id: str, *, retry_workers: bool = False) -> None:
         def _worker() -> None:
             try:
-                res = engine.resume(run_id)
+                res = engine.retry_failed_workers(run_id) if retry_workers else engine.resume(run_id)
                 if res.status == "waiting_approval" and res.pending_approval:
                     _notify_macos_hitl(run_id, res.pending_approval["action_summary"])
             except (RunLockedError, Exception):
@@ -414,6 +524,17 @@ def create_app(db_path: str | Path) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Custom agent '{agent_id}' not found")
         return {"deleted": True, "id": agent_id}
 
+    @app.post("/api/system/pick-folder")
+    def pick_folder() -> dict[str, Any]:
+        if sys.platform != "darwin":
+            raise HTTPException(status_code=400, detail="Native folder chooser is only available on macOS")
+        proc = subprocess.run(
+            ["osascript", "-e", 'POSIX path of (choose folder with prompt "选择工作目录")'],
+            capture_output=True, text=True,
+        )
+        chosen = proc.stdout.rstrip("\r\n") if proc.returncode == 0 else ""
+        return {"cancelled": not chosen, "path": chosen}
+
     @app.post("/api/system/pick-agent-file")
     def pick_agent_file() -> dict[str, Any]:
         """Open native macOS Finder file chooser to pick an existing .md agent file."""
@@ -441,26 +562,27 @@ def create_app(db_path: str | Path) -> FastAPI:
 
         async def _event_gen():
             last_sig = None
-            terminal = {"succeeded", "failed", "rolled_back"}
+            terminal = {"succeeded", "failed", "rolled_back", "cancelled"}
             while True:
-                summary = store.get_run_summary(run_id)
-                if summary is None:
+                run_row = store.get_run(run_id)
+                if run_row is None:
                     break
-                run_row = summary["run"]
-                sig = (
-                    run_row["status"],
-                    run_row["updated_at"],
-                    len(summary["attempts"]),
-                    len(summary["approvals"]),
-                )
+                with log_lock:
+                    live_logs = list(logs.get(run_id, ()))
+                seq = live_logs[-1]["seq"] if live_logs else 0
+                sig = (run_row["rev"], run_row["status"], seq)
                 if sig != last_sig:
                     last_sig = sig
+                    summary = store.get_run_summary(run_id)
+                    if summary is None:
+                        break
+                    summary["live_logs"] = live_logs
                     payload = json.dumps(summary, ensure_ascii=False)
                     yield f"event: snapshot\ndata: {payload}\n\n"
                 if once or run_row["status"] in terminal:
                     yield f"event: done\ndata: {json.dumps({'status': run_row['status']})}\n\n"
                     break
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.15)
 
         return StreamingResponse(
             _event_gen(),
@@ -513,6 +635,8 @@ def create_app(db_path: str | Path) -> FastAPI:
     def resume_run(run_id: str) -> dict[str, Any]:
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        if run_id in engine.active_run_ids():
+            raise HTTPException(status_code=409, detail=f"Run '{run_id}' is already running")
 
         # Unblock any SIGKILL demo hold flag if present
         demo_flag = workspace_root / f"sigkill_{run_id}" / "block.flag"

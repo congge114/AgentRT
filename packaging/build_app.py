@@ -11,7 +11,7 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 PACKAGING_DIR = ROOT / "packaging"
 ICON_PATH = PACKAGING_DIR / "AgentRT.icns"
 
