@@ -5,14 +5,15 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from .harnesses import build_harness_command, load_agent_body, resolve_harness_agent
+from .harnesses import build_harness_command, discover_harnesses, load_agent_body, resolve_harness_agent
 from .providers import merge_default_models
 from .router import RouteDecision, call_openai_compatible, select_route
 from .sandbox import ToolSandbox, redact_secrets, restore_fs_snapshot
@@ -26,6 +27,78 @@ from .schema import (
 from .store import AttemptStart, SQLiteStore, StepCompletion
 
 MAX_CRASH_RECOVERIES_PER_NODE = 5
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    decoder = json.JSONDecoder()
+    try:
+        value = decoder.decode(text)
+    except json.JSONDecodeError:
+        # Prefer an explicitly fenced answer over incidental braces in CLI logs.
+        fenced = re.findall(r"```(?:json)?\s*(.*?)```", text, re.I | re.S)
+        for candidate in [*fenced, text]:
+            for start in re.finditer(r"\{", candidate):
+                try:
+                    value, _ = decoder.raw_decode(candidate, start.start())
+                except json.JSONDecodeError:
+                    continue
+                return value
+    else:
+        if isinstance(value, dict):
+            return value
+    raise ValueError("Expected a JSON object")
+
+
+def _team_roster(node: NodeSpec, workflow: WorkflowSpec) -> list[dict[str, Any]]:
+    project = Path(workflow.sandbox.workspace_root).resolve()
+    if not node.team_workers:
+        discovered = discover_harnesses(project_dir=project)
+        entries = discovered.get("harnesses", discovered)
+        if isinstance(entries, dict):
+            installed = [
+                {"harness": name} for name, info in entries.items()
+                if isinstance(info, dict) and info.get("installed")
+            ]
+        else:
+            installed = [{"harness": info["id"]} for info in entries if info["installed"]]
+        return installed or [{"harness": f"llm_{tier}", "tier": tier} for tier in workflow.models]
+
+    roster = []
+    for member in node.team_workers:
+        harness = member.get("harness")
+        if harness not in (None, "", "llm_local", "llm_cloud"):
+            try:
+                resolve_harness_agent(harness, member.get("agent"), project_dir=project)
+            except (ValueError, RuntimeError, OSError, KeyError):
+                continue
+        roster.append(member)
+    return roster
+
+
+def _normalize_team_plan(
+    raw: Any, roster: list[dict[str, Any]], limit: int,
+) -> dict[str, Any]:
+    plan = raw if isinstance(raw, dict) else _extract_json_object(str(raw))
+    tasks = plan.get("subtasks")
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("Team plan requires non-empty subtasks")
+    normalized = []
+    for index, task in enumerate(tasks[:limit], 1):
+        if not isinstance(task, dict) or not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
+            raise ValueError(f"Subtask {index} requires a prompt")
+        # Only allow assignments from the roster shown to the planner.
+        member = next((
+            worker for worker in roster
+            if worker.get("harness") == task.get("harness")
+            and all(not task.get(k) or task[k] == worker.get(k) for k in ("agent", "model", "tier"))
+        ), roster[0])
+        normalized.append({
+            "id": f"sub_{index}",
+            "title": str(task.get("title") or f"Subtask {index}"),
+            "prompt": task["prompt"].strip(),
+            **{key: member.get(key) for key in ("harness", "agent", "model", "tier")},
+        })
+    return {"strategy": str(plan.get("strategy") or ""), "subtasks": normalized}
 
 
 @dataclass(frozen=True)
@@ -189,6 +262,7 @@ class DurableEngine:
             execute = {
                 "parallel": self._execute_parallel_node,
                 "agent": self._execute_agent_node,
+                "auto_team": self._execute_auto_team_node,
             }.get(node.type, self._execute_node_with_retries)
             ok, err_msg = execute(
                 run_id, node_id, node, workflow, sandbox, context
@@ -196,6 +270,200 @@ class DurableEngine:
             if not ok:
                 self._handle_failure(run_id, workflow, sandbox, err_msg or f"Node '{node_id}' failed")
                 return self._build_result(run_id)
+
+    @staticmethod
+    def _invoke_team_member(
+        spec: dict[str, Any], prompt: str, node: NodeSpec,
+        workflow: WorkflowSpec, sandbox: ToolSandbox,
+    ) -> tuple[Any, str, str, dict[str, Any] | None]:
+        harness = spec.get("harness")
+        model = spec.get("model")
+        if harness not in (None, "", "llm_local", "llm_cloud"):
+            name = spec.get("agent")
+            info, agent = resolve_harness_agent(
+                harness, name, project_dir=Path(workflow.sandbox.workspace_root).resolve(),
+            )
+            body = None
+            if agent:
+                model = model or agent.get("model")
+                native = harness == "antigravity" and agent.get("scope") not in ("custom", "skill")
+                if harness != "claude" and not native:
+                    if agent.get("path"):
+                        body = load_agent_body(Path(agent["path"]))
+                    elif agent.get("prompt_body"):
+                        body = str(agent["prompt_body"])[:8000]
+            cmd = build_harness_command(
+                harness, info["binary_path"], prompt, model=model, agent_name=name,
+                agent_body=body, extra_args=node.harness_args,
+            )
+            result = sandbox.execute_harness(
+                cmd, timeout_sec=node.timeout_sec, output_schema=None, parse_json=False,
+            )
+            output = result.output
+            if isinstance(output, dict):
+                output = output.get("stdout", output.get("text", output))
+            if isinstance(output, str):
+                output = output.rstrip("\r\n")
+            return output, f"harness:{harness}", model or name or info.get("default_model") or harness, None
+
+        tier = spec.get("tier") or (harness.removeprefix("llm_") if harness else node.tier)
+        member = node.model_copy(update={"type": "llm", "tier": tier, "model": model})
+        route = select_route(member, prompt, workflow, failed_tier=None)
+        endpoint = route.endpoint.model_copy(update={"model": model}) if model else route.endpoint
+        llm_out = call_openai_compatible(
+            endpoint, prompt, system=node.system, expect_json=False, output_schema=None,
+        )
+        return llm_out["content"], route.tier, llm_out["model"], llm_out.get("usage")
+
+    def _run_team_attempt(
+        self, run_id: str, phase_id: str, spec: dict[str, Any], prompt: str,
+        node: NodeSpec, workflow: WorkflowSpec, sandbox: ToolSandbox,
+        normalize: Callable[[Any], Any] | None = None,
+    ) -> Any:
+        attempts = self.store.list_attempts(run_id, phase_id, "execute")
+        attempt_id = self.store.start_attempt(AttemptStart(
+            run_id, phase_id, "execute", len(attempts) + 1, {**spec, "prompt": prompt},
+        ))
+        started = time.monotonic()
+        usage = None
+        try:
+            output, tier, model, usage = self._invoke_team_member(spec, prompt, node, workflow, sandbox)
+            if normalize:
+                output = normalize(output)
+        except Exception as exc:
+            self.store.fail_attempt(
+                attempt_id, f"{type(exc).__name__}: {exc}", usage=usage or getattr(exc, "usage", None),
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+            raise
+        self.store.complete_branch_attempt(
+            attempt_id, output, model_tier=tier, model_name=model, usage=usage,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        return output
+
+    def _team_plan_approval(
+        self, run_id: str, plan_id: str, plan: dict[str, Any],
+    ) -> tuple[bool, str | None] | None:
+        approval = self.store.get_latest_approval(run_id, plan_id)
+        if approval is None:
+            lines = [f"Team plan: {plan['strategy']}"]
+            for task in plan["subtasks"]:
+                member = task.get("harness") or task.get("tier") or "llm"
+                agent = task.get("agent") or task.get("model") or "default"
+                lines.append(f"{task['id']}. {task['title']} [{member}/{agent}]\n{task['prompt']}")
+            self.store.request_approval(run_id, plan_id, "\n".join(lines))
+            return True, None
+        if approval["status"] == "pending":
+            self.store.release_run(run_id, status="waiting_approval")
+            return True, None
+        if approval["status"] == "rejected":
+            return False, "Team plan rejected by operator"
+        return None
+
+    def _run_team_workers(
+        self, run_id: str, node_id: str, node: NodeSpec, workflow: WorkflowSpec,
+        sandbox: ToolSandbox, tasks: list[dict[str, Any]], saved: dict[str, Any],
+    ) -> dict[str, Any]:
+        pending = []
+        outputs = {}
+        for task in tasks:
+            phase_id = f"{node_id}::worker::{task['id']}"
+            if phase_id in saved:
+                outputs[task["id"]] = saved[phase_id]
+            else:
+                self.store.mark_running_attempts_interrupted(run_id, phase_id, "execute")
+                pending.append((phase_id, task))
+
+        if pending:
+            with ThreadPoolExecutor(max_workers=min(node.max_concurrency, len(pending))) as pool:
+                futures = {
+                    task["id"]: pool.submit(
+                        self._run_team_attempt, run_id, phase_id, task, task["prompt"],
+                        node, workflow, sandbox,
+                    )
+                    for phase_id, task in pending
+                }
+                for sub_id, future in futures.items():
+                    try:
+                        outputs[sub_id] = future.result()
+                    except Exception as exc:
+                        raise RuntimeError(f"Subtask '{sub_id}' failed: {exc}") from exc
+        return {task["id"]: outputs[task["id"]] for task in tasks}
+
+    def _execute_auto_team_node(
+        self, run_id: str, node_id: str, node: NodeSpec, workflow: WorkflowSpec,
+        sandbox: ToolSandbox, context: dict[str, Any],
+    ) -> tuple[bool, str | None]:
+        saved = {
+            a["node_id"]: a["output"] for a in self.store.get_succeeded_execute_attempts(run_id)
+            if a["node_id"].startswith(f"{node_id}::")
+        }
+        planner = {"harness": node.planner_harness, "model": node.planner_model}
+        plan_id, synth_id = f"{node_id}::plan", f"{node_id}::synthesize"
+        try:
+            env = self._eval_env(context)
+            goal = str(render_value(node.prompt, env))
+            if node.system:
+                node = node.model_copy(update={"system": str(render_value(node.system, env))})
+            if plan_id in saved:
+                plan = saved[plan_id]
+            else:
+                self.store.mark_running_attempts_interrupted(run_id, plan_id, "execute")
+                roster = _team_roster(node, workflow)
+                if not roster:
+                    return False, "No available team workers"
+                prompt = (
+                    f"Plan 1 to {node.max_subtasks} independent subtasks for this goal: {goal}\n"
+                    f"Assign each to a worker from this roster: {json.dumps(roster, ensure_ascii=False)}\n"
+                    'Return only JSON: {"strategy":"...", "subtasks":[{"id":"sub_1", "title":"...", '
+                    '"harness":"...", "agent":null, "model":null, "prompt":"self-contained instructions"}]}'
+                )
+                plan = self._run_team_attempt(
+                    run_id, plan_id, planner, prompt, node, workflow, sandbox,
+                    lambda raw: _normalize_team_plan(raw, roster, node.max_subtasks),
+                )
+            if node.require_plan_approval:
+                gate = self._team_plan_approval(run_id, plan_id, plan)
+                if gate is not None:
+                    return gate
+
+            outputs = self._run_team_workers(
+                run_id, node_id, node, workflow, sandbox, plan["subtasks"], saved,
+            )
+            if synth_id in saved:
+                summary = saved[synth_id]
+            else:
+                self.store.mark_running_attempts_interrupted(run_id, synth_id, "execute")
+                prompt = (
+                    f"Synthesize a final answer for this goal: {goal}\n"
+                    f"Strategy: {plan['strategy']}\nWorker outputs: {json.dumps(outputs, ensure_ascii=False)}"
+                )
+                summary = self._run_team_attempt(run_id, synth_id, planner, prompt, node, workflow, sandbox)
+        except Exception as exc:
+            return False, str(exc)
+
+        output = {
+            "strategy": plan["strategy"], "subtasks": plan["subtasks"],
+            "worker_outputs": outputs, "final_summary": summary,
+        }
+        parents = self.store.list_attempts(run_id, node_id, "execute")
+        parent_id = self.store.start_attempt(AttemptStart(
+            run_id, node_id, "execute", len(parents) + 1, {"goal": goal},
+        ))
+        try:
+            validate_output_schema(output, node.output_schema)
+            context["steps"][node_id] = output
+            next_node = self._select_next_node(node, context, output)
+        except Exception as exc:
+            self.store.fail_attempt(parent_id, str(exc))
+            return False, str(exc)
+        self.store.complete_attempt_and_advance(StepCompletion(
+            attempt_id=parent_id, run_id=run_id, output_data=output,
+            new_context=context, next_node_id=next_node,
+            run_status="running" if next_node is not None else "succeeded",
+        ))
+        return True, None
 
     def _execute_agent_node(
         self,

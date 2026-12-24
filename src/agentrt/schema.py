@@ -70,7 +70,7 @@ class EdgeSpec(BaseModel):
 
 
 class NodeSpec(BaseModel):
-    type: Literal["llm", "tool", "human_gate", "router", "parallel", "agent", "harness"]
+    type: Literal["llm", "tool", "human_gate", "router", "parallel", "agent", "harness", "auto_team"]
     branches: list[str] = Field(default_factory=list)
     max_concurrency: int = Field(default=4, ge=1, le=32)
     retry: RetrySpec = Field(default_factory=RetrySpec)
@@ -96,6 +96,13 @@ class NodeSpec(BaseModel):
     model: str | None = None
     harness_args: list[str] = Field(default_factory=list)
 
+    # Auto-team node fields
+    team_workers: list[dict[str, Any]] = Field(default_factory=list)
+    max_subtasks: int = Field(default=4, ge=1, le=8)
+    planner_harness: str | None = None
+    planner_model: str | None = None
+    require_plan_approval: bool = False
+
     # Tool node fields
     tool: Literal["fs_read", "fs_write", "fs_delete", "exec"] | None = None
     args: dict[str, Any] = Field(default_factory=dict)
@@ -112,6 +119,8 @@ class NodeSpec(BaseModel):
             raise ValueError("LLM node requires 'prompt'")
         if self.type == "agent" and not self.prompt:
             raise ValueError("Agent node requires 'prompt'")
+        if self.type == "auto_team" and not self.prompt:
+            raise ValueError("Auto-team node requires 'prompt'")
         if self.type == "harness" and (not self.harness or not self.prompt):
             raise ValueError("Harness node requires 'harness' and 'prompt'")
         if self.type == "tool" and not self.tool:
@@ -142,7 +151,7 @@ class WorkflowSpec(BaseModel):
             if node.type == "parallel":
                 for branch_id in node.branches:
                     branch = self.nodes.get(branch_id)
-                    if branch is None or branch.type in ("parallel", "human_gate", "agent"):
+                    if branch is None or branch.type in ("parallel", "human_gate", "agent", "auto_team"):
                         raise ValueError(f"Node '{node_id}' has invalid branch '{branch_id}'")
             for edge in node.edges:
                 if edge.to not in self.nodes:

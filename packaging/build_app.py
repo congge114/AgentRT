@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -10,6 +11,7 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+APP_VERSION = "1.0.0"
 PACKAGING_DIR = ROOT / "packaging"
 ICON_PATH = PACKAGING_DIR / "AgentRT.icns"
 
@@ -146,7 +148,18 @@ def build_app() -> Path:
     app_bundle = ROOT / "dist" / "AgentRT.app"
     if not app_bundle.exists():
         raise RuntimeError(f"Expected macOS bundle not found at {app_bundle}")
-    print(f"Built macOS bundle: {app_bundle}")
+
+    plist_path = app_bundle / "Contents" / "Info.plist"
+    if plist_path.exists():
+        with plist_path.open("rb") as f:
+            plist_data = plistlib.load(f)
+        plist_data["CFBundleShortVersionString"] = APP_VERSION
+        plist_data["CFBundleVersion"] = APP_VERSION
+        plist_data["CFBundleDisplayName"] = "AgentRT"
+        with plist_path.open("wb") as f:
+            plistlib.dump(plist_data, f)
+
+    print(f"Built macOS bundle: {app_bundle} (v{APP_VERSION})")
     return app_bundle
 
 
@@ -161,7 +174,7 @@ def build_dmg(app_bundle: Path) -> Path | None:
     shutil.copytree(app_bundle, staging / app_bundle.name, symlinks=True)
     (staging / "Applications").symlink_to("/Applications")
 
-    dmg_path = ROOT / "dist" / "AgentRT-arm64.dmg"
+    dmg_path = ROOT / "dist" / f"AgentRT-{APP_VERSION}-arm64.dmg"
     dmg_path.unlink(missing_ok=True)
     subprocess.run(
         [

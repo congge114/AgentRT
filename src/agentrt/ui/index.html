@@ -53,9 +53,9 @@
 
         <div class="starter-grid">
           <button type="button" class="starter-card" id="btn-empty-new">
-            <span class="starter-icon" aria-hidden="true">⚡</span>
-            <strong>派一个新任务</strong>
-            <span>选本机助手或模板，说一句话就开始执行</span>
+            <span class="starter-icon" aria-hidden="true">✨</span>
+            <strong>一句话调多 Agent 团队干活</strong>
+            <span>自动把目标拆成多路任务，并行派给 agy / Codex 多个助手再汇总</span>
           </button>
           <button type="button" class="starter-card" id="btn-empty-hitl">
             <span class="starter-icon" aria-hidden="true">🛡️</span>
@@ -174,43 +174,67 @@
 
       <!-- Tab 1: Plain-language Simple Builder (Zero YAML) -->
       <div id="pane-simple" class="tab-pane">
+        <div class="dispatch-mode-bar" role="radiogroup" aria-label="协作方式">
+          <button type="button" class="dispatch-pill active" id="mode-auto-team" role="radio" aria-checked="true">
+            ✨ 自动多 Agent 协作（推荐）
+          </button>
+          <button type="button" class="dispatch-pill" id="mode-single" role="radio" aria-checked="false">
+            单 Agent 执行
+          </button>
+        </div>
+
         <div class="field">
           <div class="label-with-action">
-            <label>1. 选择平台（可直接选 agy 或 codex）</label>
+            <label id="simple-platform-label">1. 选择主控规划平台（由它拆任务与汇总）</label>
             <button type="button" class="btn-ghost" id="btn-simple-add-agent">+ 添加已有 Agent</button>
           </div>
           <div class="platform-pills" id="simple-platform-pills" role="radiogroup" aria-label="选择运行平台"></div>
         </div>
         <div class="field-row">
-          <div class="field">
+          <div class="field" id="simple-agent-field" hidden>
             <label for="simple-agent-select">2. 选择里面的 Agent / 技能</label>
             <select id="simple-agent-select"></select>
           </div>
-          <div class="field">
+          <div class="field" id="simple-model-field">
             <div class="label-with-action">
-              <label for="simple-model-select">3. 选择模型（可自选或手填）</label>
+              <label for="simple-model-select" id="simple-model-label">2. 选择主控模型（可自选或手填）</label>
               <button type="button" class="btn-ghost" id="btn-refresh-models">刷新模型</button>
             </div>
             <select id="simple-model-select"></select>
           </div>
+          <div class="field" id="simple-subtasks-field">
+            <label for="simple-max-subtasks">最多拆成几个并行子任务</label>
+            <select id="simple-max-subtasks">
+              <option value="2">2 个并行子任务</option>
+              <option value="3" selected>3 个并行子任务（推荐）</option>
+              <option value="4">4 个并行子任务</option>
+              <option value="6">6 个并行子任务</option>
+            </select>
+          </div>
         </div>
         <div class="field" id="simple-custom-model-wrap" hidden>
           <label for="simple-custom-model">输入自定义模型名</label>
-          <input id="simple-custom-model" type="text" placeholder="例如：gpt-6.3-astra、qwen2.5:14b、gpt-4o">
+          <input id="simple-custom-model" type="text" placeholder="例如：gpt-6.3-astra、gemini-4-neon-high、qwen2.5:14b">
         </div>
-        <p class="field-hint" id="simple-executor-hint">切换上方平台即可直接看到 agy 或 codex 里已有的全部 Agent 与技能。</p>
+
+        <div class="field" id="simple-team-roster-wrap">
+          <label>3. 参与分工的 Agent 团队（勾选后由主控自动并行派活）</label>
+          <div class="roster-grid" id="simple-team-roster"></div>
+        </div>
+
+        <p class="field-hint" id="simple-executor-hint">主控会自动把你的目标拆成独立子任务，并行派给勾选的多个 Agent 干活并汇总最终结果。</p>
         <div class="field">
-          <label for="simple-prompt">4. 你想让它做什么？（直接说人话）</label>
-          <textarea id="simple-prompt" rows="4" placeholder="例如：帮我检查当前目录里的代码，用 3 点白话列出最重要的改进建议"></textarea>
+          <label for="simple-prompt" id="simple-prompt-label">4. 你想完成什么目标？（直接说人话）</label>
+          <textarea id="simple-prompt" rows="4" placeholder="例如：全面检查这个项目的代码架构、潜在 bug 和用户体验，各自并行分析后给我一份可执行改进清单"></textarea>
         </div>
         <div class="field">
-          <label for="simple-workspace">5. 在哪个文件夹里工作？</label>
+          <label for="simple-workspace" id="simple-workspace-label">5. 在哪个文件夹里工作？</label>
           <input id="simple-workspace" type="text">
         </div>
         <div class="check-row">
           <label class="checkbox-label">
             <input type="checkbox" id="simple-need-approval">
-            执行前先弹窗让我确认（防误操作）
+            <span id="simple-approval-label">拆完分工方案后，先弹窗给我看一眼再派发</span>
           </label>
           <label class="checkbox-label">
             <input type="checkbox" id="simple-auto-rollback" checked>

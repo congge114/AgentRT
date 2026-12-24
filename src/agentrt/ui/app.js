@@ -17,6 +17,7 @@
 
   const NODE_TYPE_LABELS = {
     harness: "本机助手",
+    auto_team: "多 Agent 团队",
     llm: "大模型",
     agent: "自主助手",
     tool: "文件/命令",
@@ -37,6 +38,7 @@
     ollamaModels: [],
     workspaceRoot: ".",
     activeCreateTab: "simple",
+    dispatchMode: "auto_team",
     selectedPlatform: "antigravity",
     eventSource: null,
     listTimer: null,
@@ -311,6 +313,112 @@
     }
   }
 
+  function setDispatchMode(mode) {
+    state.dispatchMode = mode;
+    const isTeam = mode === "auto_team";
+    $("mode-auto-team").classList.toggle("active", isTeam);
+    $("mode-auto-team").setAttribute("aria-checked", String(isTeam));
+    $("mode-single").classList.toggle("active", !isTeam);
+    $("mode-single").setAttribute("aria-checked", String(!isTeam));
+
+    $("simple-agent-field").hidden = isTeam;
+    $("simple-subtasks-field").hidden = !isTeam;
+    $("simple-team-roster-wrap").hidden = !isTeam;
+    $("simple-platform-label").textContent = isTeam
+      ? "1. 选择主控规划平台（由它拆任务与汇总）"
+      : "1. 选择平台（可直接选 agy 或 codex）";
+    $("simple-model-label").textContent = isTeam
+      ? "2. 选择主控模型（可自选或手填）"
+      : "3. 选择模型（可自选或手填）";
+    $("simple-approval-label").textContent = isTeam
+      ? "拆完分工方案后，先弹窗给我看一眼再派发"
+      : "执行前先弹窗让我确认（防误操作）";
+    updateSimpleExecutorHint();
+  }
+
+  function populateTeamRoster() {
+    const grid = $("simple-team-roster");
+    grid.innerHTML = "";
+    const workers = [];
+    const seen = new Set();
+    const pushWorker = (key, label, spec, checked = true) => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      workers.push({ key, label, spec, checked });
+    };
+
+    for (const h of state.harnesses) {
+      if (!h.installed) continue;
+      const platShort = h.id === "antigravity" ? "agy" : h.id;
+      pushWorker(
+        `${h.id}::__default__`,
+        `${platShort} · 主 Agent`,
+        { harness: h.id, description: `${PLATFORM_NAMES[h.id] || h.id} 通用执行助手` },
+        true
+      );
+      for (const ag of (h.agents || []).slice(0, 6)) {
+        const defaultOn =
+          ag.scope === "custom" ||
+          ["review-agent", "badtest-auditor", "vibecraft-reviewer"].includes(ag.name);
+        pushWorker(
+          `${h.id}::${ag.name}`,
+          `${platShort} · ${ag.name}`,
+          {
+            harness: h.id,
+            agent: ag.name,
+            ...(ag.model ? { model: ag.model } : {}),
+            description: ag.description || `${platShort} 专职助手 ${ag.name}`,
+          },
+          defaultOn
+        );
+      }
+    }
+    for (const ag of state.customAgents) {
+      if (ag.harness === "llm_local" || ag.harness === "llm_cloud") {
+        pushWorker(
+          `custom::${ag.id}`,
+          `${ag.name} (${ag.harness === "llm_local" ? "Ollama" : "云端"})`,
+          {
+            harness: ag.harness,
+            ...(ag.model ? { model: ag.model } : {}),
+            description: ag.description || ag.name,
+          },
+          true
+        );
+      }
+    }
+    if (!workers.length) {
+      pushWorker("llm_local", "本地 Ollama 助手", { harness: "llm_local", description: "本地模型执行器" }, true);
+      pushWorker("llm_cloud", "云端大模型助手", { harness: "llm_cloud", description: "云端模型执行器" }, true);
+    }
+
+    for (const w of workers) {
+      const lbl = document.createElement("label");
+      lbl.className = "roster-item";
+      lbl.title = w.spec.description || w.label;
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = w.checked;
+      cb.dataset.spec = JSON.stringify(w.spec);
+      const txt = document.createElement("span");
+      txt.textContent = w.label;
+      lbl.append(cb, txt);
+      grid.appendChild(lbl);
+    }
+  }
+
+  function selectedTeamWorkers() {
+    const picked = [];
+    for (const cb of $("simple-team-roster").querySelectorAll("input[type='checkbox']:checked")) {
+      try {
+        picked.push(JSON.parse(cb.dataset.spec));
+      } catch {
+        // ignore
+      }
+    }
+    return picked;
+  }
+
   function buildSimpleWorkflowYaml() {
     const plat = state.selectedPlatform;
     const chosenAgent = $("simple-agent-select").value;
@@ -327,10 +435,29 @@
       `rollback_on_failure: ${autoRollback ? "true" : "false"}`,
       "sandbox:",
       `  workspace_root: ${yamlQuote(ws)}`,
-      "  default_timeout_sec: 120",
+      "  default_timeout_sec: 180",
       "nodes:",
       "  main_task:",
     ];
+
+    if (state.dispatchMode === "auto_team") {
+      const workers = selectedTeamWorkers();
+      if (!workers.length) throw new Error("请至少勾选 1 个参与分工的 Agent");
+      const maxSub = Number($("simple-max-subtasks").value || 3);
+      lines.push("    type: auto_team");
+      lines.push(`    max_subtasks: ${maxSub}`);
+      lines.push(`    max_concurrency: ${Math.min(maxSub, 4)}`);
+      if (state.harnesses.some((h) => h.id === plat)) {
+        lines.push(`    planner_harness: ${plat}`);
+      } else if (plat === "llm_local" || plat === "llm_cloud") {
+        lines.push(`    planner_harness: ${plat}`);
+      }
+      if (chosenModel) lines.push(`    planner_model: ${yamlQuote(chosenModel)}`);
+      if (needApproval) lines.push("    require_plan_approval: true");
+      lines.push(`    team_workers: ${JSON.stringify(workers)}`);
+      lines.push(`    prompt: ${yamlQuote(prompt)}`);
+      return lines.join("\n") + "\n";
+    }
 
     if (state.harnesses.some((h) => h.id === plat)) {
       lines.push("    type: harness");
@@ -367,6 +494,8 @@
     }
     renderPlatformPills();
     populateSimpleAgents();
+    populateTeamRoster();
+    setDispatchMode(state.dispatchMode);
   }
 
   function switchCreateTab(tabName) {
@@ -427,7 +556,40 @@
   function renderDag(summary) {
     const stage = $("dag-stage");
     const wf = summary.run.workflow_snapshot || {};
-    const nodes = wf.nodes || {};
+    const origNodes = wf.nodes || {};
+    const nodes = {};
+    const displayLabels = {};
+    for (const [k, v] of Object.entries(origNodes)) {
+      nodes[k] = v;
+      displayLabels[k] = k;
+    }
+
+    // Dynamically expand auto_team nodes into Plan -> Parallel Workers -> Synthesize graph
+    for (const [id, spec] of Object.entries(origNodes)) {
+      if (spec.type !== "auto_team") continue;
+      const planId = `${id}::plan`;
+      const synthId = `${id}::synthesize`;
+      const planAtt = [...summary.attempts].reverse().find((a) => a.node_id === planId && a.status === "succeeded");
+      const subtasks = planAtt?.output?.subtasks || [];
+      const workerIds = subtasks.map((s) => `${id}::worker::${s.id}`);
+
+      delete nodes[id];
+      nodes[planId] = {
+        type: "auto_team",
+        edges: workerIds.length ? workerIds.map((w) => ({ to: w })) : [{ to: synthId }],
+      };
+      displayLabels[planId] = "1. 主控拆解任务";
+
+      for (const s of subtasks) {
+        const wId = `${id}::worker::${s.id}`;
+        const who = s.agent || s.harness || s.tier || "agent";
+        nodes[wId] = { type: "harness", edges: [{ to: synthId }] };
+        displayLabels[wId] = `${s.title || s.id} (${who})`;
+      }
+      nodes[synthId] = { type: "auto_team", edges: spec.edges || [] };
+      displayLabels[synthId] = "3. 汇总最终结果";
+    }
+
     const nodeIds = Object.keys(nodes);
     if (!nodeIds.length) {
       stage.innerHTML = "<div class='panel-hint'>暂无流程图节点</div>";
@@ -436,9 +598,10 @@
 
     const levels = new Map();
     const queue = [];
-    if (wf.entry && nodes[wf.entry]) {
-      levels.set(wf.entry, 0);
-      queue.push(wf.entry);
+    const entryKey = origNodes[wf.entry]?.type === "auto_team" ? `${wf.entry}::plan` : wf.entry;
+    if (entryKey && nodes[entryKey]) {
+      levels.set(entryKey, 0);
+      queue.push(entryKey);
     }
     const edges = [];
     while (queue.length) {
@@ -533,7 +696,7 @@
         return `
           <g class="dag-node" data-node-id="${escapeHtml(id)}" transform="translate(${p.x},${p.y})">
             <rect width="${boxW}" height="${boxH}" rx="10" fill="var(--bg-elevated)" stroke="${stroke}" stroke-width="1.8" />
-            <text x="12" y="23" fill="var(--text-primary)" font-size="12" font-weight="600">${escapeHtml(id.slice(0, 19))}</text>
+            <text x="12" y="23" fill="var(--text-primary)" font-size="12" font-weight="600">${escapeHtml((displayLabels[id] || id).slice(0, 19))}</text>
             <text x="12" y="41" fill="var(--text-secondary)" font-size="11">${escapeHtml(typeLabel)} · ${escapeHtml(labelStatus(st))}</text>
           </g>
         `;
@@ -553,6 +716,15 @@
     if (out == null) return "无输出内容。";
     if (typeof out === "string") return out;
     if (typeof out === "object") {
+      if (typeof out.final_summary === "string" && out.final_summary.trim()) return out.final_summary.trim();
+      if (out.strategy && Array.isArray(out.subtasks)) {
+        const lines = [`规划策略：${out.strategy}`, ""];
+        for (const s of out.subtasks) {
+          lines.push(`• [${s.id}] ${s.title} → 分配给 ${s.harness || s.tier || "llm"}${s.agent ? ` / ${s.agent}` : ""}`);
+          lines.push(`  指令：${s.prompt}`);
+        }
+        return lines.join("\n");
+      }
       if (typeof out.stdout === "string" && out.stdout.trim()) return out.stdout.trim();
       if (typeof out.content === "string" && out.content.trim()) return out.content.trim();
       if (out.path && out.bytes != null) return `已写入文件：${out.path}（${out.bytes} 字节）`;
@@ -786,6 +958,8 @@
       switchCreateTab("simple");
       newRunDialog.showModal();
     };
+    $("mode-auto-team").addEventListener("click", () => setDispatchMode("auto_team"));
+    $("mode-single").addEventListener("click", () => setDispatchMode("single"));
     $("simple-agent-select").addEventListener("change", () => {
       updateSimpleExecutorHint();
       populateSimpleModels();
@@ -1298,11 +1472,14 @@
     function openSimpleWithPlatform(platformId, agentValue) {
       harnessesDialog.close();
       state.selectedPlatform = platformId;
+      state.dispatchMode = "single";
       if (!$("simple-workspace").value.trim()) {
         $("simple-workspace").value = state.workspaceRoot;
       }
       renderPlatformPills();
       populateSimpleAgents(agentValue);
+      populateTeamRoster();
+      setDispatchMode("single");
       switchCreateTab("simple");
       newRunDialog.showModal();
       $("simple-prompt").focus();

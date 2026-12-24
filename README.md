@@ -1,15 +1,16 @@
-# agentrt
+# AgentRT v1.0.0
 
-Lightweight, CLI-first **Durable Agent Runtime** built in Python + SQLite (WAL).
+Lightweight, CLI-first & macOS Desktop **Durable Multi-Agent Runtime** built in Python + SQLite (WAL).
 
-## v0.1 Capabilities
+## v1.0.0 Capabilities
 
-- **DAG / State Machine & Parallel Fan-Out / Fan-In**: Multi-step declarative YAML graphs with safe AST conditional branching (`==`, `!=`, `in`, `and`/`or`), retries, and crash-safe `type: parallel` multi-agent concurrency.
-- **Rule-Based Model Router & Metrics**: Unified OpenAI-compatible HTTP client (`/v1/chat/completions`) routing simple tasks to local models (Ollama/vLLM) and complex tasks to cloud models, with automatic local → cloud escalation on schema/retry failure, plus per-step `duration_ms` and token usage tracking.
-- **Process-Level Tool Sandbox**: Workspace `realpath` containment (blocks traversal & symlink escape), command & env allowlists, process-group (`PGID`) timeout kill (terminates child + grandchild processes), structured JSON Schema validation, and pre-write file snapshots.
-- **Durable SQLite Checkpointing**: 3-table WAL schema (`runs`, `step_attempts`, `approvals`) with single-transaction step commits and PID ownership locks. Survives `SIGKILL` (`kill -9`) and resumes via `run_id` without re-running completed steps or branches.
-- **Human-in-the-Loop & Crash-Safe Saga Rollback**: High-risk nodes persist a pending approval and exit cleanly (`exit code 2`) until confirmed via CLI or Desktop UI; failures automatically run reverse-order compensations (restoring file snapshots and custom rollback actions), even surviving crashes mid-rollback.
-- **Native macOS Desktop App (`AgentRT.app`)**: Embedded local FastAPI + `pywebview` console with interactive DAG visualization, HITL approval modals, step I/O inspector, and one-click live `SIGKILL` recovery demo.
+- **Auto Multi-Agent Team (`type: auto_team`)**: Give a single natural-language goal — a Planner agent decomposes it into parallel subtasks, dispatches them concurrently across your local `Antigravity (agy)`, `Codex`, `Claude`, or Ollama/cloud agents, and synthesizes the final deliverable with per-phase SQLite checkpoints and optional Plan Approval.
+- **Local Harness Discovery & Direct Selection (`type: harness`)**: Automatically discovers local `codex` (including system agents & models), `antigravity (agy)` (including live `agy models`, custom & plugin agents, and skills), `claude`, `gemini`, `opencode`, `aider`, `cursor`, and `goose`, plus custom `.md` agent import via macOS Finder.
+- **DAG / State Machine & Parallel Fan-Out / Fan-In**: Declarative YAML graphs with safe AST conditional branching, retries, durable ReAct tool-calling loops (`type: agent`), and crash-safe `type: parallel` branches.
+- **Rule-Based Model Router & Ollama Discovery**: Unified OpenAI-compatible HTTP/SSE client with local→cloud auto-escalation, global `~/.agentrt/providers.yaml`, and per-step latency & token metrics.
+- **Hardened Process Sandbox**: Workspace `realpath` containment, command & env allowlists, PGID timeout kill (including grandchild processes), output truncation + spill logs, secret redaction before SQLite persistence, optional macOS `sandbox-exec` Seatbelt isolation, and pre-write file snapshots.
+- **Durable SQLite Checkpointing, Fork & Saga Rollback**: Survives `SIGKILL` (`kill -9`) and resumes seamlessly via `run_id`; supports checkpoint time-travel (`agentrt fork`), HITL approval gates (with native macOS notifications), and crash-safe reverse Saga rollback.
+- **Standalone macOS App (`AgentRT.app` & `AgentRT-1.0.0-arm64.dmg`)**: Zero-YAML Simple Mode (Auto Multi-Agent & Single Agent), realtime SSE updates, live SVG DAG visualization, and bundled zero-dependency CLI.
 
 ## Quick Start
 
