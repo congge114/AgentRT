@@ -140,3 +140,28 @@ def test_local_vs_cloud_routing_and_retry_escalation(tmp_path: Path) -> None:
             (1, "local", "failed"),
             (2, "cloud", "succeeded"),
         ]
+
+
+def test_node_explicit_model_override_in_select_route() -> None:
+    from agentrt.router import select_route
+
+    wf = WorkflowSpec.model_validate(
+        {
+            "name": "override-demo",
+            "entry": "n1",
+            "models": {
+                "local": {"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b"},
+            },
+            "nodes": {
+                "n1": {
+                    "type": "llm",
+                    "tier": "local",
+                    "model": "qwen2.5:14b",
+                    "prompt": "hi",
+                }
+            },
+        }
+    )
+    decision = select_route(wf.nodes["n1"], "hi", wf)
+    assert decision.tier == "local"
+    assert decision.endpoint.model == "qwen2.5:14b"

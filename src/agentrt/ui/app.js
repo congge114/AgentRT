@@ -32,6 +32,8 @@
     inspectedNodeId: null,
     presets: [],
     harnesses: [],
+    providers: {},
+    ollamaModels: [],
     workspaceRoot: ".",
     activeCreateTab: "simple",
     eventSource: null,
@@ -74,8 +76,98 @@
     return JSON.stringify(String(str ?? ""));
   }
 
+  function selectedSimpleModel() {
+    const pick = $("simple-model-select").value;
+    if (pick === "__custom__") {
+      return $("simple-custom-model").value.trim() || null;
+    }
+    return pick || null;
+  }
+
+  function populateSimpleModels() {
+    const execVal = $("simple-executor").value;
+    const sel = $("simple-model-select");
+    sel.innerHTML = "";
+
+    const candidates = [];
+    let defaultLabel = "自动 / 跟随默认模型";
+
+    if (execVal.startsWith("harness:")) {
+      const [, harnessId, , agentDefault] = execVal.split(":");
+      const h = state.harnesses.find((item) => item.id === harnessId);
+      const defModel = agentDefault || h?.default_model || "";
+      if (defModel) defaultLabel = `默认（${defModel}）`;
+      for (const m of h?.available_models || []) {
+        candidates.push(m);
+      }
+      if (agentDefault && !candidates.includes(agentDefault)) {
+        candidates.unshift(agentDefault);
+      }
+    } else if (execVal === "model:local") {
+      const saved = state.providers?.local?.model;
+      if (saved) {
+        defaultLabel = `已配置本地模型（${saved}）`;
+        candidates.push(saved);
+      }
+      for (const m of state.ollamaModels) {
+        if (!candidates.includes(m)) candidates.push(m);
+      }
+    } else {
+      const savedCloud = state.providers?.cloud?.model;
+      const savedLocal = state.providers?.local?.model;
+      if (savedCloud) {
+        defaultLabel = `已配置云端模型（${savedCloud}）`;
+        candidates.push(savedCloud);
+      } else if (savedLocal) {
+        defaultLabel = `已配置模型（${savedLocal}）`;
+        candidates.push(savedLocal);
+      }
+      for (const m of [...state.ollamaModels, "gpt-4o-mini", "gpt-4o", "deepseek-chat", "claude-3-7-sonnet"]) {
+        if (!candidates.includes(m)) candidates.push(m);
+      }
+    }
+
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = defaultLabel;
+    sel.appendChild(defOpt);
+
+    for (const m of candidates) {
+      const opt = document.createElement("option");
+      opt.value = m;
+      opt.textContent = m;
+      sel.appendChild(opt);
+    }
+
+    const customOpt = document.createElement("option");
+    customOpt.value = "__custom__";
+    customOpt.textContent = "✏️ 自定义输入模型名…";
+    sel.appendChild(customOpt);
+
+    $("simple-custom-model-wrap").hidden = true;
+    $("simple-custom-model").value = "";
+  }
+
+  function populateForkModelDatalist() {
+    const dl = $("fork-models-list");
+    dl.innerHTML = "";
+    const all = new Set();
+    for (const h of state.harnesses) {
+      for (const m of h.available_models || []) all.add(m);
+    }
+    for (const m of state.ollamaModels) all.add(m);
+    if (state.providers?.local?.model) all.add(state.providers.local.model);
+    if (state.providers?.cloud?.model) all.add(state.providers.cloud.model);
+    for (const m of all) {
+      const opt = document.createElement("option");
+      opt.value = m;
+      dl.appendChild(opt);
+    }
+  }
+
   function buildSimpleWorkflowYaml() {
     const execVal = $("simple-executor").value;
+    const chosenModel = selectedSimpleModel();
     const prompt = $("simple-prompt").value.trim();
     if (!prompt) throw new Error("请先写一句你想让助手做什么");
     const ws = $("simple-workspace").value.trim() || state.workspaceRoot;
@@ -94,19 +186,21 @@
     ];
 
     if (execVal.startsWith("harness:")) {
-      const [, harnessId, agentName, modelName] = execVal.split(":");
+      const [, harnessId, agentName] = execVal.split(":");
       lines.push("    type: harness");
       lines.push(`    harness: ${harnessId}`);
       if (agentName) lines.push(`    agent: ${agentName}`);
-      if (modelName) lines.push(`    model: ${modelName}`);
+      if (chosenModel) lines.push(`    model: ${yamlQuote(chosenModel)}`);
     } else if (execVal === "model:local" || execVal === "model:cloud") {
       const tier = execVal.split(":")[1];
       lines.push("    type: llm");
       lines.push(`    tier: ${tier}`);
+      if (chosenModel) lines.push(`    model: ${yamlQuote(chosenModel)}`);
     } else {
       lines.push("    type: agent");
       lines.push("    tier: auto");
       lines.push("    max_turns: 4");
+      if (chosenModel) lines.push(`    model: ${yamlQuote(chosenModel)}`);
     }
 
     if (needApproval) {
@@ -147,6 +241,7 @@
     if (!$("simple-workspace").value.trim()) {
       $("simple-workspace").value = state.workspaceRoot;
     }
+    populateSimpleModels();
   }
 
   function switchCreateTab(tabName) {
@@ -566,6 +661,12 @@
       switchCreateTab("simple");
       newRunDialog.showModal();
     };
+    $("simple-executor").addEventListener("change", populateSimpleModels);
+    $("simple-model-select").addEventListener("change", () => {
+      const isCustom = $("simple-model-select").value === "__custom__";
+      $("simple-custom-model-wrap").hidden = !isCustom;
+      if (isCustom) $("simple-custom-model").focus();
+    });
     $("btn-new-run").addEventListener("click", openNewRun);
     $("btn-empty-new").addEventListener("click", openNewRun);
     $("btn-empty-hitl").addEventListener("click", () => startPresetDirectly("hitl_gate"));
@@ -645,8 +746,13 @@
       $("fork-node-id").textContent = nodeId;
       const hasPrompt = spec.type === "llm" || spec.type === "agent" || spec.type === "harness";
       const hasArgs = spec.type === "tool";
+      $("fork-model-wrap").hidden = !hasPrompt;
       $("fork-prompt-wrap").hidden = !hasPrompt;
       $("fork-args-wrap").hidden = !hasArgs;
+      if (hasPrompt) {
+        populateForkModelDatalist();
+        $("fork-model").value = spec.model || "";
+      }
       $("fork-prompt").value = hasPrompt ? (spec.prompt || "") : "";
       $("fork-args").value = hasArgs ? JSON.stringify(spec.args || {}, null, 2) : "";
       forkDialog.showModal();
@@ -661,6 +767,9 @@
       if (!nodeId || !sourceRunId) return;
       try {
         const override = {};
+        if (!$("fork-model-wrap").hidden && $("fork-model").value.trim()) {
+          override.model = $("fork-model").value.trim();
+        }
         if (!$("fork-prompt-wrap").hidden && $("fork-prompt").value.trim()) {
           override.prompt = $("fork-prompt").value;
         }
@@ -747,6 +856,8 @@
           };
         }
         await api("/api/providers", { method: "PUT", body: JSON.stringify({ models }) });
+        state.providers = models;
+        populateSimpleModels();
         showToast("模型设置已保存");
       } catch (err) {
         showToast(`保存失败：${err.message}`);
@@ -833,6 +944,7 @@
       harnessesDialog.close();
       populateSimpleExecutors();
       $("simple-executor").value = executorValue;
+      populateSimpleModels();
       switchCreateTab("simple");
       newRunDialog.showModal();
       $("simple-prompt").focus();
@@ -886,13 +998,17 @@
       }
     });
 
-    const [health, presetsData, harnessesData] = await Promise.all([
+    const [health, presetsData, harnessesData, providersData, ollamaData] = await Promise.all([
       api("/api/health"),
       api("/api/presets"),
       api("/api/harnesses").catch(() => ({ harnesses: [], summary: {} })),
+      api("/api/providers").catch(() => ({ models: {} })),
+      api("/api/providers/ollama").catch(() => ({ models: [] })),
     ]);
     state.workspaceRoot = health.workspace_root || ".";
     state.harnesses = harnessesData.harnesses || [];
+    state.providers = providersData.models || {};
+    state.ollamaModels = ollamaData.models || [];
     $("version-label").textContent = `v${health.version} · 多 Agent 调度台`;
     $("db-path").textContent = health.db_path;
     $("db-path").title = health.db_path;

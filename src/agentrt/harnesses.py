@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import tomllib
@@ -66,6 +67,28 @@ def _default_model(config: Path) -> str | None:
         return None
 
 
+def _available_models(harness_id: str, home: Path, default_model: str | None) -> list[str]:
+    found: list[str] = []
+    if harness_id == "codex":
+        cache = home / ".codex" / "models_cache.json"
+        if not cache.is_symlink() and cache.is_file():
+            try:
+                data = json.loads(cache.read_text(encoding="utf-8", errors="replace"))
+                for item in data.get("models", []):
+                    if (
+                        isinstance(item, dict)
+                        and item.get("visibility", "list") != "hide"
+                        and isinstance(item.get("slug"), str)
+                        and item["slug"].strip()
+                    ):
+                        found.append(item["slug"].strip())
+            except (OSError, ValueError):
+                pass
+    if default_model and default_model not in found:
+        found.insert(0, default_model)
+    return list(dict.fromkeys(redact_secrets(found)))
+
+
 def _markdown(path: Path) -> tuple[dict[str, Any], str]:
     if path.is_symlink() or not path.is_file():
         return {}, ""
@@ -127,10 +150,12 @@ def _discover(harness_id: str, home: Path, project: Path, search_path: str) -> d
         return list(dict.fromkeys(paths))
 
     agents, skills = directories(spec.agents), directories(spec.skills)
+    default_model = redact_secrets(_default_model(config)) if config else None
     return {
         "id": harness_id, "installed": binary is not None, "binary_path": binary,
         "config_path": str(config) if config else None,
-        "default_model": redact_secrets(_default_model(config)) if config else None,
+        "default_model": default_model,
+        "available_models": _available_models(harness_id, home, default_model),
         "agent_dirs": list(map(str, agents)), "skill_dirs": list(map(str, skills)),
         "plugin_dirs": list(map(str, directories(spec.plugins))),
         "agents": _scan(agents, skill=False), "skills": _scan(skills, skill=True),

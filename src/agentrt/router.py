@@ -30,9 +30,15 @@ class RouteDecision:
 
 
 def _make_decision(
-    models: dict[str, ModelEndpointSpec], tier: str, reason: str
+    models: dict[str, ModelEndpointSpec],
+    tier: str,
+    reason: str,
+    override_model: str | None = None,
 ) -> RouteDecision:
-    return RouteDecision(tier=tier, endpoint=models[tier], reason=reason)
+    endpoint = models[tier]
+    if override_model:
+        endpoint = endpoint.model_copy(update={"model": override_model})
+    return RouteDecision(tier=tier, endpoint=endpoint, reason=reason)
 
 
 def select_route(
@@ -55,7 +61,7 @@ def select_route(
     if node.tier in ("local", "cloud"):
         if node.tier not in models:
             raise ValueError(f"Requested model tier '{node.tier}' not configured in workflow.models")
-        return _make_decision(models, node.tier, "explicit_tier")
+        return _make_decision(models, node.tier, "explicit_tier", node.model)
 
     # 3. Auto complexity rules
     needs_cloud = (
@@ -64,14 +70,14 @@ def select_route(
         or (workflow.routing.cloud_for_structured and node.output_schema is not None)
     )
     if needs_cloud and "cloud" in models:
-        return _make_decision(models, "cloud", "complexity_rule")
+        return _make_decision(models, "cloud", "complexity_rule", node.model)
 
     if "local" in models:
-        return _make_decision(models, "local", "default_local")
+        return _make_decision(models, "local", "default_local", node.model)
 
     # Fallback if only cloud is configured
     first_tier = next(iter(models))
-    return _make_decision(models, first_tier, "fallback_only_tier")
+    return _make_decision(models, first_tier, "fallback_only_tier", node.model)
 
 
 def _extract_json(text: str) -> Any:

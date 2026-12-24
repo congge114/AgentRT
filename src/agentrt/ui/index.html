@@ -174,17 +174,27 @@
 
       <!-- Tab 1: Plain-language Simple Builder (Zero YAML) -->
       <div id="pane-simple" class="tab-pane">
-        <div class="field">
-          <label for="simple-executor">1. 让谁来干活？</label>
-          <select id="simple-executor"></select>
-          <p class="field-hint" id="simple-executor-hint">会自动识别你电脑上已安装的 Codex、Antigravity 助手和已配置的模型。</p>
+        <div class="field-row">
+          <div class="field">
+            <label for="simple-executor">1. 让谁来干活？</label>
+            <select id="simple-executor"></select>
+          </div>
+          <div class="field">
+            <label for="simple-model-select">2. 选择模型（可自选或手填）</label>
+            <select id="simple-model-select"></select>
+          </div>
         </div>
+        <div class="field" id="simple-custom-model-wrap" hidden>
+          <label for="simple-custom-model">输入自定义模型名</label>
+          <input id="simple-custom-model" type="text" placeholder="例如：gpt-6.3-astra、qwen2.5:14b、gpt-4o">
+        </div>
+        <p class="field-hint" id="simple-executor-hint">会自动识别你电脑上已安装的 Codex 模型、本机 Ollama 模型与全局云端模型。</p>
         <div class="field">
-          <label for="simple-prompt">2. 你想让它做什么？（直接说人话）</label>
+          <label for="simple-prompt">3. 你想让它做什么？（直接说人话）</label>
           <textarea id="simple-prompt" rows="4" placeholder="例如：帮我检查当前目录里的代码，用 3 点白话列出最重要的改进建议"></textarea>
         </div>
         <div class="field">
-          <label for="simple-workspace">3. 在哪个文件夹里工作？</label>
+          <label for="simple-workspace">4. 在哪个文件夹里工作？</label>
           <input id="simple-workspace" type="text">
         </div>
         <div class="check-row">
@@ -257,6 +267,11 @@
       <h1 id="fork-title">修改这一步，从这里重新跑</h1>
       <p class="approval-meta">原任务：<code id="fork-source-run"></code> · 起点步骤：<code id="fork-node-id"></code></p>
       <p class="field-hint">这一步之前已经完成的结果会自动复用，不会重复花钱或重跑。</p>
+      <div class="field" id="fork-model-wrap" hidden>
+        <label for="fork-model">切换这一步使用的模型（留空沿用原模型）</label>
+        <input id="fork-model" type="text" list="fork-models-list" placeholder="例如：gpt-6.3-astra / gpt-6.2-sol / qwen2.5:7b">
+        <datalist id="fork-models-list"></datalist>
+      </div>
       <div class="field" id="fork-prompt-wrap" hidden>
         <label for="fork-prompt">修改发给助手的指令</label>
         <textarea id="fork-prompt" rows="5"></textarea>
