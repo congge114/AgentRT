@@ -230,7 +230,6 @@ class SQLiteStore:
             isolation_level=None,  # explicit BEGIN / COMMIT transactions
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
@@ -244,7 +243,8 @@ class SQLiteStore:
             yield conn
             conn.execute("COMMIT")
         except BaseException:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
@@ -252,6 +252,7 @@ class SQLiteStore:
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(SCHEMA_SQL)
             conn.execute("PRAGMA foreign_keys=OFF")
             with conn:
@@ -321,22 +322,36 @@ class SQLiteStore:
             nodes = snapshot["nodes"]
             if from_node_id not in nodes:
                 raise ValueError(f"Unknown fork node '{from_node_id}'")
+            if conn.execute("SELECT 1 FROM runs WHERE id = ?", (new_run_id,)).fetchone():
+                raise ValueError(f"Run '{new_run_id}' already exists")
+            # Branches execute under their parallel parent, which owns the outgoing edges.
+            entry = next((nid for nid, node in nodes.items()
+                          if node.get("type") == "parallel" and from_node_id in node["branches"]),
+                         from_node_id)
+            checkpoint_ids = [from_node_id]
+            if nodes[from_node_id].get("type") == "parallel":
+                checkpoint_ids.extend(nodes[from_node_id]["branches"])
             for nid, changes in (node_overrides or {}).items():
                 if nid not in nodes:
                     raise ValueError(f"Unknown override node '{nid}'")
                 nodes[nid].update(changes)
             WorkflowSpec.model_validate(snapshot)
 
+            # Start at the first attempt, including child phases created before the parent.
+            placeholders = ",".join("?" for _ in checkpoint_ids)
             cutoff = conn.execute(
-                "SELECT MIN(id) FROM step_attempts WHERE run_id = ? AND node_id = ?",
-                (source_run_id, from_node_id),
+                f"""SELECT MIN(id) FROM step_attempts WHERE run_id = ? AND kind = 'execute'
+                    AND (node_id IN ({placeholders}) OR instr(node_id, ?) = 1)""",
+                (source_run_id, *checkpoint_ids, f"{from_node_id}::"),
             ).fetchone()[0]
+            if cutoff is None and entry != source["current_node_id"]:
+                raise ValueError(f"Fork node '{from_node_id}' has not been reached")
             now = _utc_now()
             conn.execute(
                 """INSERT INTO runs (id, workflow_name, workflow_snapshot_json, status,
                                      current_node_id, created_at, updated_at)
                    VALUES (?, ?, ?, 'pending', ?, ?, ?)""",
-                (new_run_id, snapshot["name"], _dumps(snapshot), from_node_id, now, now),
+                (new_run_id, snapshot["name"], _dumps(snapshot), entry, now, now),
             )
             columns = """node_id, kind, attempt_no, status, model_tier, model_name,
                          duration_ms, prompt_tokens, completion_tokens, total_tokens,
@@ -346,21 +361,21 @@ class SQLiteStore:
                 f"""INSERT INTO step_attempts (run_id, {columns})
                     SELECT ?, {copied} FROM step_attempts
                     WHERE run_id = ? AND kind = 'execute' AND status = 'succeeded'
-                      AND (? IS NULL OR id < ?) AND node_id != ? AND instr(node_id, ?) != 1
+                      AND (? IS NULL OR id < ?)
                     ORDER BY id""",
-                (new_run_id, source_run_id, cutoff, cutoff, from_node_id, f"{from_node_id}::"),
+                (new_run_id, source_run_id, cutoff, cutoff),
             )
             context = source["context"].copy()
             context["steps"] = {
                 nid: _loads(output) for nid, output in conn.execute(
                     "SELECT node_id, output_json FROM step_attempts WHERE run_id = ? ORDER BY id",
                     (new_run_id,),
-                )
+                ) if nid in nodes
             }
             context.update(context_overrides or {})
             context["_forked_from"] = {"run_id": source_run_id, "from_node_id": from_node_id}
             conn.execute("UPDATE runs SET context_json = ? WHERE id = ?", (_dumps(context), new_run_id))
-        return self.get_run(new_run_id)  # type: ignore[return-value]
+            return self._decode_run(conn.execute(_SELECT_RUN_BY_ID_SQL, (new_run_id,)).fetchone())
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -427,7 +442,7 @@ class SQLiteStore:
             row = conn.execute("SELECT status, owner_pid FROM runs WHERE id = ?", (run_id,)).fetchone()
             if row is None:
                 return False
-            if row["status"] == "running" and _is_pid_alive(row["owner_pid"] or 0):
+            if _is_pid_alive(row["owner_pid"] or 0):
                 raise RunLockedError(f"Run '{run_id}' is active")
             conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
             return True
@@ -527,6 +542,39 @@ class SQLiteStore:
             updated = conn.execute(_SELECT_RUN_BY_ID_SQL, (run_id,)).fetchone()
             return self._decode_run(updated)
 
+    def stop_run(self, run_id: str, *, failed: bool = False, owned: bool = False) -> str:
+        """Finalize cancellation or a failed background launch in one write transaction."""
+        now = _utc_now()
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT owner_pid, status FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if row is None:
+                if failed:
+                    return "deleted"
+                raise KeyError(f"Run '{run_id}' not found")
+            if _is_pid_alive(row["owner_pid"] or 0) and not (owned and row["owner_pid"] == os.getpid()):
+                if failed:
+                    return row["status"]
+                raise RunLockedError(f"Run '{run_id}' is active in another worker")
+            if row["status"] not in ("pending", "running", "rolling_back", "waiting_approval"):
+                return row["status"]
+            if failed and row["status"] == "waiting_approval":
+                return row["status"]
+            status = "failed" if failed else "cancelled"
+            error = "Background execution failed" if failed else "Cancelled by operator"
+            conn.execute(
+                """UPDATE step_attempts SET status='interrupted', finished_at=?, error=COALESCE(error, ?)
+                   WHERE run_id=? AND status='running'""", (now, error, run_id),
+            )
+            conn.execute(
+                """UPDATE approvals SET status='rejected', comment=?, decided_at=?
+                   WHERE run_id=? AND status='pending'""", (error, now, run_id),
+            )
+            conn.execute(
+                "UPDATE runs SET owner_pid=NULL, status=?, error=? WHERE id=?", (status, error, run_id),
+            )
+            _bump_run_rev(conn, run_id, now)
+            return status
+
     def release_run(self, run_id: str, status: str | None = None, error: str | None = None) -> None:
         now = _utc_now()
         with self._tx(immediate=True) as conn:
@@ -547,6 +595,11 @@ class SQLiteStore:
     ) -> None:
         now = _utc_now()
         with self._tx(immediate=True) as conn:
+            if clear_error and status == "running":
+                conn.execute(
+                    """UPDATE approvals SET status='rejected', comment='Superseded by worker retry', decided_at=?
+                       WHERE run_id=? AND status='pending'""", (now, run_id),
+                )
             _bump_run_rev(conn, run_id, now)
             conn.execute(
                 "UPDATE runs SET status = ?, error = CASE WHEN ? THEN NULL ELSE coalesce(?, error) END WHERE id = ?",

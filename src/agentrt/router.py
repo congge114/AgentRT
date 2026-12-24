@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from .providers import validate_base_url
 from .schema import (
     ModelEndpointSpec,
     NodeSpec,
@@ -87,7 +88,7 @@ def _extract_json(text: str) -> Any:
         cleaned = match.group(1).strip()
     try:
         return json.loads(cleaned)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise OutputValidationError(f"Model response is not valid JSON: {exc}") from exc
 
 
@@ -101,6 +102,7 @@ def call_openai_compatible(
     on_token: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Call an OpenAI-compatible /chat/completions endpoint (supports optional SSE streaming)."""
+    validate_base_url(endpoint.base_url)
     url = f"{endpoint.base_url.rstrip('/')}/chat/completions"
     headers = {"Content-Type": "application/json"}
     if endpoint.api_key_env:

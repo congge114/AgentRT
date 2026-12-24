@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -38,6 +39,7 @@ from .providers import (
     load_provider_config,
     merge_default_models,
     save_provider_config,
+    validate_base_url,
 )
 from .sandbox import _atomic_write_text, redact_secrets
 from .schema import ModelEndpointSpec, WorkflowSpec
@@ -257,11 +259,12 @@ def _notify_macos_hitl(run_id: str, summary: str) -> None:
     if sys.platform != "darwin" or os.environ.get("PYTEST_CURRENT_TEST"):
         return
     title = "AgentRT 需要人工审批"
-    body = f"{run_id}: {summary[:110]}".replace('"', '\\"')
-    script = f'display notification "{body}" with title "{title}"'
+    body = f"{run_id}: {summary[:110]}".replace("\0", "")
     try:
         subprocess.Popen(
-            ["osascript", "-e", script],
+            ["osascript", "-e", "on run argv", "-e",
+             "display notification (item 1 of argv) with title (item 2 of argv)",
+             "-e", "end run", "--", body, title],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -287,9 +290,9 @@ def ui_state(**changes: Any) -> dict[str, Any]:
     with _settings_lock:
         try:
             state = json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
+        except (OSError, ValueError, RecursionError):
             state = {}
-        if not isinstance(state, dict):
+        if not isinstance(state, dict) or not isinstance(state.get("last_workspace", ""), str):
             state = {}
         if changes:
             state.update(changes)
@@ -304,9 +307,13 @@ class UIPreferences(BaseModel):
 def _load_team_presets(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or []
-    if not isinstance(data, list) or not all(isinstance(item, dict) and "id" in item for item in data):
-        raise HTTPException(status_code=500, detail="Invalid team presets file")
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or []
+        json.dumps(data, allow_nan=False)
+    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid team presets file") from exc
+    if not isinstance(data, list) or not all(isinstance(item, dict) and isinstance(item.get("id"), str) for item in data):
+        raise HTTPException(status_code=400, detail="Invalid team presets file")
     return data
 
 
@@ -321,6 +328,10 @@ def create_app(db_path: str | Path) -> FastAPI:
         limit = 24 * 1024
         text = redact_secrets(chunk).encode()[-limit:].decode(errors="ignore")
         with log_lock:
+            if run_id not in logs and len(logs) >= 50:
+                active = set(engine.active_run_ids(db_file))
+                oldest = next((rid for rid in logs if rid not in active), next(iter(logs)))
+                del logs[oldest]
             entries = logs.setdefault(run_id, deque(maxlen=160))
             seq = entries[-1]["seq"] + 1 if entries else 1
             entries.append({"seq": seq, "node_id": node_id, "text": text})
@@ -407,7 +418,7 @@ def create_app(db_path: str | Path) -> FastAPI:
     @app.delete("/api/runs/{run_id}")
     def delete_run(run_id: str) -> dict[str, Any]:
         try:
-            if run_id in engine.active_run_ids():
+            if run_id in engine.active_run_ids(db_file):
                 raise RunLockedError(f"Run '{run_id}' is active")
             if not store.delete_run(run_id):
                 raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
@@ -421,6 +432,8 @@ def create_app(db_path: str | Path) -> FastAPI:
     def cancel_run(run_id: str) -> dict[str, Any]:
         try:
             return engine.cancel(run_id)
+        except RunLockedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -445,15 +458,29 @@ def create_app(db_path: str | Path) -> FastAPI:
         return summary
 
     def _run_in_background(run_id: str, *, retry_workers: bool = False) -> None:
+        def _failed() -> None:
+            logging.getLogger(__name__).exception("Background execution failed for run %s", run_id)
+            store.stop_run(run_id, failed=True)
+
         def _worker() -> None:
             try:
                 res = engine.retry_failed_workers(run_id) if retry_workers else engine.resume(run_id)
+            except RunLockedError:
+                return
+            except Exception:
+                _failed()
+                return
+            try:
                 if res.status == "waiting_approval" and res.pending_approval:
                     _notify_macos_hitl(run_id, res.pending_approval["action_summary"])
-            except (RunLockedError, Exception):
-                pass
+            except Exception:
+                logging.getLogger(__name__).exception("Approval notification failed for run %s", run_id)
 
-        _spawn_background(_worker)
+        try:
+            _spawn_background(_worker)
+        except Exception as exc:
+            _failed()
+            raise HTTPException(status_code=503, detail="Cannot start background worker") from exc
 
     @app.get("/api/providers")
     def get_providers() -> dict[str, Any]:
@@ -466,7 +493,11 @@ def create_app(db_path: str | Path) -> FastAPI:
         for tier in ("local", "cloud"):
             raw = req.models.get(tier)
             if raw and raw.get("base_url") and raw.get("model"):
-                spec = ModelEndpointSpec.model_validate(raw)
+                try:
+                    spec = ModelEndpointSpec.model_validate(raw)
+                    validate_base_url(spec.base_url)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid {tier} endpoint") from exc
                 cleaned[tier] = spec.model_dump(mode="json", exclude_none=True)
         path = save_provider_config({"models": cleaned})
         return {"config_path": str(path), "models": cleaned}
@@ -528,10 +559,13 @@ def create_app(db_path: str | Path) -> FastAPI:
     def pick_folder() -> dict[str, Any]:
         if sys.platform != "darwin":
             raise HTTPException(status_code=400, detail="Native folder chooser is only available on macOS")
-        proc = subprocess.run(
-            ["osascript", "-e", 'POSIX path of (choose folder with prompt "选择工作目录")'],
-            capture_output=True, text=True,
-        )
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", 'POSIX path of (choose folder with prompt "选择工作目录")'],
+                capture_output=True, text=True, timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            return {"cancelled": True}
         chosen = proc.stdout.rstrip("\r\n") if proc.returncode == 0 else ""
         return {"cancelled": not chosen, "path": chosen}
 
@@ -544,7 +578,10 @@ def create_app(db_path: str | Path) -> FastAPI:
             'POSIX path of (choose file with prompt "选择电脑上已有的 Agent 定义文件 (.md)" '
             'of type {"public.text", "net.daringfireball.markdown", "md"})'
         )
-        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        try:
+            proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return {"cancelled": True}
         if proc.returncode != 0:
             return {"cancelled": True}
         chosen = proc.stdout.strip()
@@ -566,6 +603,7 @@ def create_app(db_path: str | Path) -> FastAPI:
             while True:
                 run_row = store.get_run(run_id)
                 if run_row is None:
+                    yield "event: deleted\ndata: {}\n\n"
                     break
                 with log_lock:
                     live_logs = list(logs.get(run_id, ()))
@@ -575,6 +613,7 @@ def create_app(db_path: str | Path) -> FastAPI:
                     last_sig = sig
                     summary = store.get_run_summary(run_id)
                     if summary is None:
+                        yield "event: deleted\ndata: {}\n\n"
                         break
                     summary["live_logs"] = live_logs
                     payload = json.dumps(summary, ensure_ascii=False)
@@ -635,7 +674,7 @@ def create_app(db_path: str | Path) -> FastAPI:
     def resume_run(run_id: str) -> dict[str, Any]:
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
-        if run_id in engine.active_run_ids():
+        if run_id in engine.active_run_ids(db_file):
             raise HTTPException(status_code=409, detail=f"Run '{run_id}' is already running")
 
         # Unblock any SIGKILL demo hold flag if present
@@ -678,7 +717,7 @@ def create_app(db_path: str | Path) -> FastAPI:
 
         step1_cmd = (
             "import json, pathlib; "
-            "pathlib.Path('step1_runs.log').open('a').write('ran\\n'); "
+            "pathlib.Path('step1_runs.log').open('a', encoding='utf-8').write('ran\\n'); "
             "print(json.dumps({'token': 'checkpoint-ok'}))"
         )
         step2_cmd = (

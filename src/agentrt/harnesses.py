@@ -216,14 +216,15 @@ def load_custom_agents(path: str | Path | None = None) -> list[dict[str, Any]]:
         return []
     try:
         raw = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError):
+        json.dumps(raw, allow_nan=False)
+    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
         return []
     items = raw.get("agents", []) if isinstance(raw, dict) else []
     if not isinstance(items, list):
         return []
     result: list[dict[str, Any]] = []
     for item in items:
-        if isinstance(item, dict) and item.get("name") and item.get("harness"):
+        if isinstance(item, dict) and all(isinstance(item.get(k), str) and item[k] for k in ("name", "harness")):
             result.append(redact_secrets(dict(item)))
     return result
 
@@ -481,6 +482,11 @@ def build_harness_command(
     use_native_agy_agent = harness_id == "antigravity" and bool(agent_name) and not agent_body
     if agent_body and harness_id != "claude":
         prompt = f"[Agent: {agent_name}]\n{agent_body[:8000]}\n\nTask:\n{prompt}"
+    # Some harnesses take -p values, others positional text. Keep both unambiguous.
+    if prompt.startswith("-"):
+        prompt = " " + prompt
+    if (model and model.startswith("-")) or (agent_name and agent_name.startswith("-")):
+        raise ValueError("Model and agent names cannot start with '-'")
     model_args = ["-m", model] if model else []
     if harness_id == "codex":
         return [binary_path, "exec", "--ephemeral", "-s", "workspace-write", *model_args, *extra, prompt]

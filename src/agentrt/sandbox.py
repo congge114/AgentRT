@@ -24,6 +24,20 @@ from .schema import OutputValidationError, SandboxSpec, validate_output_schema
 _SECRET = re.compile(
     r"sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{12,}|AKIA[0-9A-Z]{16}"
 )
+_SECRET_TAIL = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{0,11}|ghp_[A-Za-z0-9]{0,19}|Bearer [A-Za-z0-9._-]{0,11}"
+    r"|AKIA[0-9A-Z]{0,15}|s|sk|g|gh|ghp|B|Be|Bea|Bear|Beare|Bearer|A|AK|AKI)\Z"
+)
+_JSON_LIMIT = 16 * 1024 * 1024
+
+
+def _check_json_depth(value: Any, depth: int = 0) -> None:
+    if not isinstance(value, (dict, list)):
+        return
+    if depth >= 512:
+        raise ValueError("JSON nesting exceeds 512 levels")
+    for child in value.values() if isinstance(value, dict) else value:
+        _check_json_depth(child, depth + 1)
 
 
 def redact_secrets(value: Any) -> Any:
@@ -69,10 +83,10 @@ def resolve_safe_path(workspace_root: Path, target: str) -> Path:
     """Resolve target within workspace_root, rejecting traversal and symlink escapes."""
     root = workspace_root.resolve()
     candidate = Path(target)
-    if candidate.is_absolute():
-        resolved = candidate.resolve()
-    else:
+    try:
         resolved = (root / candidate).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SandboxViolationError("Invalid workspace path") from exc
     if not resolved.is_relative_to(root):
         raise SandboxViolationError(
             f"Path '{target}' escapes workspace_root '{root}'"
@@ -228,7 +242,7 @@ class ToolSandbox:
             raise SandboxViolationError("'exec' requires 'cmd' as a non-empty list of strings")
 
         program = cmd[0]
-        if "/" in program or "\\" in program:
+        if not program or "/" in program or "\\" in program or any("\0" in arg for arg in cmd):
             raise SandboxViolationError(
                 f"Command '{program}' must be a bare executable name in allowed_commands"
             )
@@ -244,6 +258,12 @@ class ToolSandbox:
         if isinstance(args.get("env"), dict):
             for k, v in args["env"].items():
                 if k in self.spec.allowed_env:
+                    if k == "PATH" and str(v) != safe_env.get("PATH"):
+                        # A child PATH override must not select the allowlisted executable.
+                        executable = shutil.which(program, path=safe_env.get("PATH", os.defpath))
+                        if executable is None:
+                            raise FileNotFoundError(f"Command not found: {program}")
+                        cmd = [os.path.abspath(executable), *cmd[1:]]
                     safe_env[str(k)] = str(v)
 
         return self._run_subprocess(
@@ -310,11 +330,15 @@ class ToolSandbox:
         # Preserve large JSON documents for validation without retaining raw output in RAM.
         json_file = tempfile.SpooledTemporaryFile(max_size=limit) if parse_json else None
 
-        def emit(index: int, chunk: str) -> None:
+        def emit(index: int, clean: str) -> None:
             nonlocal log_path, log
-            if not chunk:
+            if not clean:
                 return
-            clean = redact_secrets(chunk)
+            encoded = clean.encode()
+            room = limit - len(buffers[index])
+            buffers[index].extend(encoded[:room])
+            if len(encoded) > room:
+                truncated[index] = True
             with log_lock:
                 if log is None and truncated[index]:
                     log_path = self.snapshot_dir / "logs" / f"{uuid.uuid4().hex}.log"
@@ -333,45 +357,54 @@ class ToolSandbox:
         def read_pipe(index: int, pipe: Any) -> None:
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
             pending = ""
-            hiding = False
+            continuation = None
+
+            def mask(match: re.Match[str]) -> str:
+                nonlocal continuation
+                if match.end() == len(match.string):
+                    if match[0].startswith("sk-"):
+                        continuation = r"^[A-Za-z0-9_-]+"
+                    elif match[0].startswith("ghp_"):
+                        continuation = r"^[A-Za-z0-9]+"
+                    elif match[0].startswith("Bearer "):
+                        continuation = r"^[A-Za-z0-9._-]+"
+                return "[REDACTED]"
+
             try:
                 with pipe:
                     while data := pipe.read1(8192):
                         if index == 0 and json_file is not None:
+                            if json_file.tell() + len(data) > max(limit, _JSON_LIMIT):
+                                raise OutputValidationError("Command JSON exceeds the size limit")
                             json_file.write(data)
-                        room = limit - len(buffers[index])
-                        buffers[index].extend(data[:room])
-                        if len(data) > room:
-                            truncated[index] = True
                         chunk = pending + decoder.decode(data)
                         pending = ""
                         # Hold possible credential prefixes across pipe reads. Once a
                         # long token is masked, discard its continuation in bounded space.
-                        if hiding:
-                            chunk = re.sub(r"^[A-Za-z0-9._-]+", "", chunk)
+                        if continuation:
+                            chunk = re.sub(continuation, "", chunk)
                             if not chunk:
                                 continue
-                            hiding = False
-                        tail = re.search(r"(?:sk-|ghp_|Bearer |AKIA)[A-Za-z0-9._-]*$|(?:s|sk|g|gh|ghp|B|Be|Bea|Bear|Beare|Bearer|A|AK|AKI)$", chunk)
+                            continuation = None
+                        chunk = _SECRET.sub(mask, chunk)
+                        tail = _SECRET_TAIL.search(chunk)
                         if tail:
                             pending = tail.group()
                             chunk = chunk[:tail.start()]
-                            if _SECRET.fullmatch(pending):
-                                chunk += "[REDACTED]"
-                                pending = ""
-                                hiding = True
-                            elif len(pending) > 128:
-                                chunk += pending
-                                pending = ""
                         emit(index, chunk)
                     emit(index, pending + decoder.decode(b"", final=True))
             except Exception as exc:
                 errors.append(exc)
 
-        proc = subprocess.Popen(
-            cmd, cwd=str(safe_cwd), env=safe_env, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=str(safe_cwd), env=safe_env, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, start_new_session=True,
+            )
+        except BaseException:
+            if json_file is not None:
+                json_file.close()
+            raise
         readers = []
         deadline = time.monotonic() + effective_timeout
         try:
@@ -381,7 +414,7 @@ class ToolSandbox:
                 try:
                     output = proc.communicate(timeout=effective_timeout)
                 except subprocess.TimeoutExpired as exc:
-                    raise SandboxTimeoutError(f"Command {cmd} timed out after {effective_timeout}s") from exc
+                    raise SandboxTimeoutError(f"Command {redact_secrets(cmd)} timed out after {effective_timeout}s") from exc
                 pipes = tuple(io.BytesIO(part.encode() if isinstance(part, str) else part) for part in output)
             readers = [threading.Thread(target=read_pipe, args=(i, pipe), daemon=True)
                        for i, pipe in enumerate(pipes)]
@@ -392,7 +425,7 @@ class ToolSandbox:
                 if errors:
                     raise errors[0]
                 if time.monotonic() >= deadline:
-                    raise SandboxTimeoutError(f"Command {cmd} timed out after {effective_timeout}s")
+                    raise SandboxTimeoutError(f"Command {redact_secrets(cmd)} timed out after {effective_timeout}s")
                 if cancel_event is None:
                     time.sleep(0.05)
                 else:
@@ -412,13 +445,15 @@ class ToolSandbox:
             if proc.returncode != 0:
                 log_hint = f" (full log: {log_path})" if log_path else ""
                 raise RuntimeError(
-                    f"Command {cmd} exited with code {proc.returncode}: {stderr.strip() or stdout.strip()}{log_hint}"
+                    f"Command {redact_secrets(cmd)} exited with code {proc.returncode}: {stderr.strip() or stdout.strip()}{log_hint}"
                 )
             if json_file is not None:
                 json_file.seek(0)
                 try:
-                    return ToolResult(output=json.load(json_file))
-                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    document = json.load(json_file)
+                    _check_json_depth(document)
+                    return ToolResult(output=document)
+                except (ValueError, RecursionError) as exc:
                     raise OutputValidationError(f"Command stdout is not valid JSON: {exc}") from exc
         except BaseException:
             if proc.poll() is None or any(reader.is_alive() for reader in readers):

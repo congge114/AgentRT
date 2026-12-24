@@ -128,12 +128,12 @@ class DurableEngine:
     """Executes workflows step-by-step with atomic SQLite checkpoints."""
 
     _active_lock = threading.Lock()
-    _active_runs: dict[str, threading.Event] = {}
+    _active_runs: dict[tuple[Path, str], threading.Event] = {}
 
     @classmethod
-    def active_run_ids(cls) -> list[str]:
+    def active_run_ids(cls, db_path: Path | None = None) -> list[str]:
         with cls._active_lock:
-            return list(cls._active_runs)
+            return [rid for db, rid in cls._active_runs if db_path is None or db == db_path]
 
     def __init__(
         self, store: SQLiteStore, snapshot_dir: str | Path | None = None,
@@ -141,6 +141,7 @@ class DurableEngine:
     ) -> None:
         self.on_log = on_log
         self.store = store
+        self._db = store.db_path.resolve()
         self.snapshot_dir = (
             Path(snapshot_dir)
             if snapshot_dir is not None
@@ -184,30 +185,23 @@ class DurableEngine:
     def _sandbox_hooks(self, run_id: str, node_id: str, attempt_id: int) -> dict[str, Any]:
         return {
             "on_snapshot": lambda meta: self.store.update_attempt_rollback_meta(attempt_id, meta),
-            "cancel_event": self._active_runs[run_id],
+            "cancel_event": self._active_runs[self._db, run_id],
             "on_output": (lambda chunk: self.on_log(run_id, node_id, chunk)) if self.on_log else None,
         }
 
     def _finish_cancel(self, run_id: str) -> None:
-        self.store.mark_running_attempts_interrupted(run_id)
-        self.store.release_run(run_id, status="cancelled", error="Cancelled by operator")
+        self.store.stop_run(run_id, owned=True)
 
     def cancel(self, run_id: str) -> dict[str, Any]:
         with self._active_lock:
-            event = self._active_runs.get(run_id)
+            event = self._active_runs.get((self._db, run_id))
             if event is not None:
                 event.set()
                 return {"run_id": run_id, "status": "cancelling"}
-            run = self.store.get_run(run_id)
-            if run is None:
-                raise KeyError(f"Run '{run_id}' not found")
-            if run["status"] in ("pending", "running", "waiting_approval"):
-                self._finish_cancel(run_id)
-                return {"run_id": run_id, "status": "cancelled"}
-            return {"run_id": run_id, "status": run["status"]}
+            return {"run_id": run_id, "status": self.store.stop_run(run_id)}
 
     def validate_worker_retry(self, run_id: str) -> None:
-        if run_id in self.active_run_ids():
+        if run_id in self.active_run_ids(self._db):
             raise RunLockedError(f"Run '{run_id}' is active")
         run = self.store.get_run(run_id)
         if run is None:
@@ -231,15 +225,28 @@ class DurableEngine:
 
     def resume(self, run_id: str, *, _retry_workers: bool = False) -> RunResult:
         with self._active_lock:
-            if run_id in self._active_runs:
+            if (self._db, run_id) in self._active_runs:
                 raise RunLockedError(f"Run '{run_id}' is already active in this process")
-            self._active_runs[run_id] = threading.Event()
+            event = threading.Event()
+            self._active_runs[self._db, run_id] = event
         try:
+            if _retry_workers:
+                current = self.store.get_run(run_id)
+                if current is None:
+                    raise KeyError(f"Run '{run_id}' not found")
+                self._check_worker_retry(current)
             run = self.store.acquire_run(run_id)
-            return self._resume_acquired(run_id, run, _retry_workers)
-        finally:
+            result = self._resume_acquired(run_id, run, _retry_workers)
+        except BaseException:
             with self._active_lock:
-                self._active_runs.pop(run_id, None)
+                self._active_runs.pop((self._db, run_id), None)
+            raise
+        with self._active_lock:
+            self._active_runs.pop((self._db, run_id))
+            if event.is_set() and result.status == "waiting_approval":
+                self._finish_cancel(run_id)
+                return self._build_result(run_id)
+        return result
 
     def _resume_acquired(self, run_id: str, run: dict[str, Any], retry_workers: bool) -> RunResult:
         try:
@@ -279,9 +286,10 @@ class DurableEngine:
         self, run_id: str, workflow: WorkflowSpec, sandbox: ToolSandbox
     ) -> RunResult:
         while True:
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             run = self.store.get_run(run_id)
-            assert run is not None
+            if run is None:
+                raise KeyError(f"Run '{run_id}' not found")
             node_id = run["current_node_id"]
             if node_id is None:
                 self.store.release_run(run_id, status="succeeded")
@@ -344,7 +352,7 @@ class DurableEngine:
             ok, err_msg = execute(
                 run_id, node_id, node, workflow, sandbox, context
             )
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             if not ok:
                 self._handle_failure(run_id, workflow, sandbox, err_msg or f"Node '{node_id}' failed")
                 return self._build_result(run_id)
@@ -398,7 +406,7 @@ class DurableEngine:
         node: NodeSpec, workflow: WorkflowSpec, sandbox: ToolSandbox,
         normalize: Callable[[Any], Any] | None = None,
     ) -> Any:
-        _check_cancelled(self._active_runs[run_id])
+        _check_cancelled(self._active_runs[self._db, run_id])
         attempts = self.store.list_attempts(run_id, phase_id, "execute")
         attempt_id = self.store.start_attempt(AttemptStart(
             run_id, phase_id, "execute", len(attempts) + 1, {**spec, "prompt": prompt},
@@ -409,13 +417,13 @@ class DurableEngine:
             output, tier, model, usage = self._invoke_team_member(
                 spec, prompt, node, workflow, sandbox, **self._sandbox_hooks(run_id, phase_id, attempt_id),
             )
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             if normalize:
                 output = normalize(output)
         except RunCancelledError:
             raise
         except Exception as exc:
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             self.store.fail_attempt(
                 attempt_id, f"{type(exc).__name__}: {exc}", usage=usage or getattr(exc, "usage", None),
                 duration_ms=int((time.monotonic() - started) * 1000),
@@ -475,7 +483,7 @@ class DurableEngine:
                     except RunCancelledError:
                         raise
                     except Exception as exc:
-                        _check_cancelled(self._active_runs[run_id])
+                        _check_cancelled(self._active_runs[self._db, run_id])
                         raise RuntimeError(f"Subtask '{sub_id}' failed: {exc}") from exc
         return {task["id"]: outputs[task["id"]] for task in tasks}
 
@@ -519,7 +527,7 @@ class DurableEngine:
             outputs = self._run_team_workers(
                 run_id, node_id, node, workflow, sandbox, plan["subtasks"], saved,
             )
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             if synth_id in saved:
                 summary = saved[synth_id]
             else:
@@ -532,7 +540,7 @@ class DurableEngine:
         except RunCancelledError:
             raise
         except Exception as exc:
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             return False, str(exc)
 
         output = {
@@ -550,7 +558,7 @@ class DurableEngine:
         except RunCancelledError:
             raise
         except Exception as exc:
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             self.store.fail_attempt(parent_id, str(exc))
             return False, str(exc)
         self.store.complete_attempt_and_advance(StepCompletion(
@@ -572,7 +580,7 @@ class DurableEngine:
         transcript: list[dict[str, Any]] = []
         env = self._eval_env(context)
         for turn in range(1, node.max_turns + 1):
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             turn_node_id = f"{node_id}::turn_{turn}"
             attempts = self.store.list_attempts(run_id, turn_node_id, "execute")
             saved = next((a for a in attempts if a["status"] == "succeeded"), None)
@@ -617,7 +625,7 @@ class DurableEngine:
                     response = call_openai_compatible(
                         route.endpoint, prompt, system=system, expect_json=True, output_schema=None,
                     )
-                    _check_cancelled(self._active_runs[run_id])
+                    _check_cancelled(self._active_runs[self._db, run_id])
                     record = response["content"]
                     usage = response.get("usage")
                     if digest and hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest() != digest:
@@ -653,7 +661,7 @@ class DurableEngine:
             except RunCancelledError:
                 raise
             except Exception as exc:
-                _check_cancelled(self._active_runs[run_id])
+                _check_cancelled(self._active_runs[self._db, run_id])
                 error = f"{type(exc).__name__}: {exc}"
                 if attempt_id is None:
                     attempt_id = self.store.start_attempt(proposal)
@@ -730,7 +738,7 @@ class DurableEngine:
                     return False, f"Branch '{b}' failed: {error}"
                 outputs[b] = self.store.list_attempts(run_id, node_id=b, kind="execute")[-1]["output"]
 
-        _check_cancelled(self._active_runs[run_id])
+        _check_cancelled(self._active_runs[self._db, run_id])
         parallel_output = {b: outputs[b] for b in node.branches}
         attempts = self.store.list_attempts(run_id, node_id=node_id, kind="execute")
         attempt_id = self.store.start_attempt(
@@ -745,7 +753,7 @@ class DurableEngine:
         except RunCancelledError:
             raise
         except Exception as exc:
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             error = f"{type(exc).__name__}: {exc}"
             self.store.fail_attempt(attempt_id, error, duration_ms=int((time.monotonic() - started) * 1000))
             return False, error
@@ -861,7 +869,7 @@ class DurableEngine:
         branch: bool = False,
     ) -> tuple[bool, str | None]:
         while True:
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             attempts = self.store.list_attempts(run_id, node_id=node_id, kind="execute")
             failed = [a for a in attempts if a["status"] == "failed"]
             interrupted = [a for a in attempts if a["status"] == "interrupted"]
@@ -877,7 +885,7 @@ class DurableEngine:
             except RunCancelledError:
                 raise
             except Exception as exc:
-                _check_cancelled(self._active_runs[run_id])
+                _check_cancelled(self._active_runs[self._db, run_id])
                 if not branch:
                     raise
                 prepared = _PreparedAttempt(input_data={})
@@ -905,11 +913,11 @@ class DurableEngine:
                 output_data, rollback_meta, model_name, usage = self._invoke_node(
                     node, prepared, sandbox, **self._sandbox_hooks(run_id, node_id, attempt_id),
                 )
-                _check_cancelled(self._active_runs[run_id])
+                _check_cancelled(self._active_runs[self._db, run_id])
             except RunCancelledError:
                 raise
             except Exception as exc:
-                _check_cancelled(self._active_runs[run_id])
+                _check_cancelled(self._active_runs[self._db, run_id])
                 err_msg = f"{type(exc).__name__}: {exc}"
                 self.store.fail_attempt(
                     attempt_id,
@@ -922,7 +930,7 @@ class DurableEngine:
                 if len(failed) + 1 >= node.retry.max_attempts:
                     return False, err_msg
                 if node.retry.backoff_sec > 0:
-                    self._active_runs[run_id].wait(node.retry.backoff_sec)
+                    self._active_runs[self._db, run_id].wait(node.retry.backoff_sec)
                 continue
 
             duration_ms = int((time.monotonic() - started) * 1000)
@@ -1041,7 +1049,7 @@ class DurableEngine:
         except RunCancelledError:
             raise
         except Exception as exc:
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             err = f"{type(exc).__name__}: {exc}"
             self.store.fail_attempt(attempt_id, err)
             return f"{node_id}: {err}"
@@ -1056,7 +1064,7 @@ class DurableEngine:
 
         rollback_errors: list[str] = []
         for step in reversed(self._ordered_succeeded_steps(run_id)):
-            _check_cancelled(self._active_runs[run_id])
+            _check_cancelled(self._active_runs[self._db, run_id])
             err = self._compensate_step(run_id, step, workflow, context, sandbox)
             if err is not None:
                 rollback_errors.append(err)
@@ -1102,7 +1110,8 @@ class DurableEngine:
 
     def _build_result(self, run_id: str) -> RunResult:
         run = self.store.get_run(run_id)
-        assert run is not None
+        if run is None:
+            raise KeyError(f"Run '{run_id}' not found")
         pending = None
         if run["status"] == "waiting_approval":
             pending = self.store.get_pending_approval(run_id)

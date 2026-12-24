@@ -61,15 +61,28 @@
   const labelType = (t) => NODE_TYPE_LABELS[t] || t;
 
   async function api(path, options = {}) {
-    const res = await fetch(path, {
-      headers: { "Content-Type": "application/json" },
-      ...options,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.detail || `HTTP ${res.status}`);
+    const controller = new AbortController();
+    const timer = path.startsWith("/api/system/pick-") ? null : setTimeout(() => controller.abort(), 30000);
+    try {
+      const res = await fetch(path, {
+        headers: { "Content-Type": "application/json" },
+        ...options,
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted) throw new Error("请求超时");
+      if (!res.ok) {
+        const error = new Error(data.detail || `HTTP ${res.status}`);
+        error.status = res.status;
+        throw error;
+      }
+      return data;
+    } catch (err) {
+      if (controller.signal.aborted) throw new Error("请求超时");
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    return data;
   }
 
   function showToast(msg, icon, duration = 4500) {
@@ -581,7 +594,7 @@
 
   function displayWorkspace(path) {
     $("simple-workspace").value = path;
-    $("workspace-name").textContent = path.split("/").filter(Boolean).pop() || path;
+    $("workspace-name").textContent = path.split(/[\\/]/).filter(Boolean).pop() || path;
     $("btn-pick-workspace").title = path;
   }
 
@@ -811,7 +824,24 @@
   async function deleteRun(run) {
     if (!confirm(`确定删除「${run.workflow_name}」的任务记录？此操作无法撤销。`)) return;
     try {
-      await api(`/api/runs/${encodeURIComponent(run.id)}`, { method: "DELETE" });
+      const path = "/api/runs/" + encodeURIComponent(run.id);
+      try {
+        await api(path, { method: "DELETE" });
+      } catch (err) {
+        if (err.status !== 409) throw err;
+        if (!confirm("任务仍在运行，确定停止后删除记录？")) return;
+        await api(path + "/cancel", { method: "POST" });
+        for (let i = 0; i < 20; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          try {
+            await api(path, { method: "DELETE" });
+            break;
+          } catch (retryError) {
+            if (retryError.status === 404) break;
+            if (retryError.status !== 409 || i === 19) throw retryError;
+          }
+        }
+      }
       if (state.selectedRunId === run.id) await selectRun(null);
       await refreshRunListOnly();
     } catch (err) {
@@ -1414,6 +1444,7 @@
 
   function closeEventStream() {
     clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
     state.eventSource?.close();
     state.eventSource = null;
     $("sse-badge").hidden = true;
@@ -1455,6 +1486,11 @@
       if (previous?.status !== snapshot.run.status || previous?.current_node_id !== snapshot.run.current_node_id) {
         refreshRunListOnly().catch(() => {});
       }
+    });
+    es.addEventListener("deleted", () => {
+      if (!current()) return;
+      selectRun(null);
+      refreshRunListOnly().catch((err) => showToast(err.message));
     });
     es.addEventListener("done", reconnect);
     es.onerror = reconnect;
@@ -1508,7 +1544,7 @@
       subscribeRunStream(runId, seq);
     } catch (err) {
       if (seq !== state.selectSeq) return;
-      if (!state.selectedSummary) selectRun(null);
+      if (!state.selectedSummary || err.status === 404) selectRun(null);
       showToast(`读取任务失败：${err.message}`);
     }
   }

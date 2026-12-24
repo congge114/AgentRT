@@ -90,12 +90,14 @@ def build_icns() -> Path | None:
     for filename, px in sizes:
         subprocess.run(
             ["sips", "-z", str(px), str(px), str(base_png), "--out", str(iconset / filename)],
+            timeout=60,
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
     subprocess.run(
         ["iconutil", "-c", "icns", str(iconset), "-o", str(ICON_PATH)],
+        timeout=120,
         check=True,
     )
     shutil.rmtree(iconset, ignore_errors=True)
@@ -144,7 +146,7 @@ def build_app() -> Path:
         cmd.extend(["--icon", str(icon)])
     cmd.append(str(entry))
 
-    subprocess.run(cmd, cwd=str(ROOT), check=True)
+    subprocess.run(cmd, cwd=str(ROOT), check=True, timeout=1200)
     app_bundle = ROOT / "dist" / "AgentRT.app"
     if not app_bundle.exists():
         raise RuntimeError(f"Expected macOS bundle not found at {app_bundle}")
@@ -189,6 +191,7 @@ def build_dmg(app_bundle: Path) -> Path | None:
             "UDZO",
             str(dmg_path),
         ],
+        timeout=600,
         check=True,
     )
     shutil.rmtree(staging, ignore_errors=True)

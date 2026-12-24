@@ -7,6 +7,7 @@ import os
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 import yaml
@@ -18,13 +19,32 @@ def default_config_path() -> Path:
     return Path(os.environ.get("AGENTRT_CONFIG") or "~/.agentrt/providers.yaml").expanduser()
 
 
+def validate_base_url(url: str) -> None:
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or any(c.isspace() for c in url):
+        raise ValueError("Expected an HTTP or HTTPS endpoint")
+    # Accessing port also checks its range and format.
+    _ = parsed.port
+
+
 def load_provider_config(path: str | Path | None = None) -> dict[str, Any]:
     target = Path(path).expanduser() if path else default_config_path()
     if not target.exists():
         return {"models": {}}
-    data = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
-    if not isinstance(data, dict) or not isinstance(data.setdefault("models", {}), dict):
-        raise ValueError("Provider configuration must contain a models mapping")
+    try:
+        data = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict) or not isinstance(data.setdefault("models", {}), dict):
+            return {"models": {}}
+        json.dumps(data["models"], allow_nan=False)
+    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return {"models": {}}
+    for tier in ("local", "cloud"):
+        if tier in data["models"]:
+            try:
+                spec = ModelEndpointSpec.model_validate(data["models"][tier])
+                validate_base_url(spec.base_url)
+            except ValueError:
+                del data["models"][tier]
     return data
 
 
@@ -39,9 +59,10 @@ def discover_ollama_models(
     base_url: str = "http://127.0.0.1:11434", timeout_sec: float = 1.5
 ) -> list[str]:
     try:
+        validate_base_url(base_url)
         with urlopen(f"{base_url.rstrip('/')}/api/tags", timeout=timeout_sec) as response:
             data = json.load(response)
-    except (OSError, HTTPException, ValueError):
+    except (OSError, HTTPException, ValueError, RecursionError):
         return []
     if not isinstance(data, dict) or not isinstance(data.get("models"), list):
         return []
