@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .engine import DurableEngine
+from .harnesses import discover_harnesses
 from .providers import (
     default_config_path,
     discover_ollama_models,
@@ -339,6 +340,11 @@ def create_app(db_path: str | Path) -> FastAPI:
     def scan_ollama(base_url: str = "http://127.0.0.1:11434") -> dict[str, Any]:
         models = discover_ollama_models(base_url=base_url)
         return {"base_url": base_url, "models": models, "online": len(models) > 0}
+
+    @app.get("/api/harnesses")
+    def list_harnesses(project_dir: str | None = None) -> dict[str, Any]:
+        proj = Path(project_dir).expanduser().resolve() if project_dir else workspace_root
+        return discover_harnesses(project_dir=proj)
 
     @app.get("/api/runs/{run_id}/events")
     async def stream_run_events(run_id: str, once: bool = False) -> StreamingResponse:

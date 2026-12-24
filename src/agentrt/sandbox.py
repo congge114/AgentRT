@@ -32,6 +32,12 @@ def redact_secrets(value: Any) -> Any:
     return value
 
 
+def harness_search_path(home_dir: Path, path_env: str | None = None) -> str:
+    path = os.environ.get("PATH", "") if path_env is None else path_env
+    dirs = [path, str(home_dir / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    return os.pathsep.join(filter(None, dirs))
+
+
 class SandboxViolationError(PermissionError):
     """Raised when a tool call violates path isolation or command allowlist."""
 
@@ -191,7 +197,6 @@ class ToolSandbox:
 
         cwd_arg = args.get("cwd", ".")
         safe_cwd = resolve_safe_path(self.workspace_root, str(cwd_arg))
-        effective_timeout = timeout_sec if timeout_sec is not None else self.spec.default_timeout_sec
 
         safe_env = {k: os.environ[k] for k in self.spec.allowed_env if k in os.environ}
         if isinstance(args.get("env"), dict):
@@ -199,6 +204,34 @@ class ToolSandbox:
                 if k in self.spec.allowed_env:
                     safe_env[str(k)] = str(v)
 
+        return self._run_subprocess(cmd, safe_cwd, safe_env, timeout_sec, bool(args.get("parse_json")))
+
+    def execute_harness(
+        self, cmd: list[str], *, cwd: str = ".", timeout_sec: float | None = None,
+        output_schema: dict[str, Any] | None = None, parse_json: bool = False,
+    ) -> ToolResult:
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) for c in cmd):
+            raise SandboxViolationError("Harness requires a non-empty list of strings")
+        binary = Path(cmd[0]).absolute()
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise SandboxViolationError(f"Harness executable unavailable: {binary}")
+        safe_cwd = resolve_safe_path(self.workspace_root, cwd)
+        safe_env = {
+            key: os.environ[key] for key in self.spec.allowed_env
+            if not re.search(r"token|secret|key|password|credential|auth|bearer", key, re.I)
+            and key in os.environ
+        }
+        safe_env["PATH"] = harness_search_path(Path.home())
+        result = self._run_subprocess([str(binary), *cmd[1:]], safe_cwd, safe_env, timeout_sec, parse_json)
+        if output_schema is not None:
+            validate_output_schema(result.output, output_schema)
+        return result
+
+    def _run_subprocess(
+        self, cmd: list[str], safe_cwd: Path, safe_env: dict[str, str],
+        timeout_sec: float | None, parse_json: bool = False,
+    ) -> ToolResult:
+        effective_timeout = timeout_sec if timeout_sec is not None else self.spec.default_timeout_sec
         if (self.spec.os_isolation == "macos_seatbelt" and sys.platform == "darwin"
                 and shutil.which("sandbox-exec")):
             root = json.dumps(str(self.workspace_root), ensure_ascii=False)
@@ -227,12 +260,11 @@ class ToolSandbox:
                 f"Command {cmd} timed out after {effective_timeout}s"
             ) from exc
 
-        parse_json = bool(args.get("parse_json", False))
         limit = self.spec.max_output_bytes
         log_path = None
         if not parse_json and (len(stdout.encode()) > limit or len(stderr.encode()) > limit):
             log_path = self.snapshot_dir / "logs" / f"{uuid.uuid4().hex}.log"
-            _atomic_write_text(log_path, stdout + stderr)
+            _atomic_write_text(log_path, redact_secrets(stdout + stderr))
 
             def truncate(stream: str) -> str:
                 marker = "\n...[truncated]"

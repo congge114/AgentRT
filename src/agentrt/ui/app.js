@@ -5,6 +5,7 @@
     selectedSummary: null,
     inspectedNodeId: null,
     presets: [],
+    workspaceRoot: ".",
     eventSource: null,
     listTimer: null,
   };
@@ -564,6 +565,119 @@
         showToast(`保存配置失败：${err.message}`);
       }
     });
+
+    // Local Harnesses & Agents discovery modal
+    const harnessesDialog = $("harnesses-dialog");
+    async function loadHarnessesIntoDialog() {
+      $("harnesses-summary").textContent = "正在扫描本机 Harness 与 Agent…";
+      const data = await api("/api/harnesses");
+      const s = data.summary || {};
+      $("harnesses-summary").textContent =
+        `已发现 ${s.installed_harnesses || 0} 个已安装 Harness、${s.total_agents || 0} 个自定义 Agent、${s.total_skills || 0} 个 Skills（仅读取元数据，不读取任何密钥文件）`;
+      $("btn-harnesses").textContent = `本机 Harness (${s.installed_harnesses || 0})`;
+
+      const container = $("harnesses-container");
+      container.innerHTML = "";
+      const sorted = [...(data.harnesses || [])].sort(
+        (a, b) => Number(b.installed) - Number(a.installed) || (b.agents?.length || 0) - (a.agents?.length || 0)
+      );
+      for (const h of sorted) {
+        const card = document.createElement("article");
+        card.className = "harness-card";
+        const badgeClass = h.installed ? "succeeded" : "";
+        const badgeText = h.installed ? "已安装" : "未安装";
+        const metaParts = [];
+        if (h.binary_path) metaParts.push(h.binary_path);
+        if (h.default_model) metaParts.push(`model=${h.default_model}`);
+
+        card.innerHTML = `
+          <div class="harness-card-head">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <strong>${escapeHtml(h.id)}</strong>
+              <span class="badge ${badgeClass}">${badgeText}</span>
+            </div>
+            ${h.installed ? `<button type="button" class="btn btn-secondary btn-sm btn-use-harness">编排此 Harness</button>` : ""}
+          </div>
+          ${metaParts.length ? `<div class="harness-meta" title="${escapeHtml(metaParts.join(" · "))}">${escapeHtml(metaParts.join(" · "))}</div>` : ""}
+        `;
+
+        if (h.installed) {
+          card.querySelector(".btn-use-harness").addEventListener("click", () => {
+            openHarnessWorkflowTemplate(h.id, null, h.default_model);
+          });
+        }
+
+        if (h.agents?.length) {
+          for (const ag of h.agents) {
+            const row = document.createElement("div");
+            row.className = "harness-agent-row";
+            row.innerHTML = `
+              <div class="harness-agent-info">
+                <div class="harness-agent-name">${escapeHtml(ag.name)}</div>
+                <div class="harness-agent-desc" title="${escapeHtml(ag.description || ag.path)}">${escapeHtml(ag.description || ag.path)}</div>
+              </div>
+              ${h.installed ? `<button type="button" class="btn btn-primary btn-sm">编排此 Agent</button>` : ""}
+            `;
+            if (h.installed) {
+              row.querySelector("button").addEventListener("click", () => {
+                openHarnessWorkflowTemplate(h.id, ag.name, ag.model || h.default_model);
+              });
+            }
+            card.appendChild(row);
+          }
+        }
+
+        if (h.skills?.length) {
+          const details = document.createElement("details");
+          details.className = "harness-skills-details";
+          details.innerHTML = `
+            <summary>已发现 ${h.skills.length} 个 Skills</summary>
+            <div class="harness-skill-tags">${h.skills.map((sk) => `<span class="badge">${escapeHtml(sk.name)}</span>`).join("")}</div>
+          `;
+          card.appendChild(details);
+        }
+        container.appendChild(card);
+      }
+    }
+
+    function openHarnessWorkflowTemplate(harnessId, agentName, modelName) {
+      harnessesDialog.close();
+      const lines = [
+        `name: harness-${harnessId}${agentName ? `-${agentName}` : ""}`,
+        "entry: run_harness",
+        "rollback_on_failure: true",
+        "sandbox:",
+        `  workspace_root: ${JSON.stringify(state.workspaceRoot)}`,
+        "  default_timeout_sec: 120",
+        "nodes:",
+        "  run_harness:",
+        "    type: harness",
+        `    harness: ${harnessId}`,
+      ];
+      if (agentName) lines.push(`    agent: ${agentName}`);
+      if (modelName) lines.push(`    model: ${modelName}`);
+      lines.push('    prompt: "Summarize the files in the current workspace in 3 concise bullet points."');
+      $("workflow-yaml").value = lines.join("\n") + "\n";
+      $("preset-desc").textContent = `已基于本机 ${harnessId}${agentName ? ` / ${agentName}` : ""} 生成可持久化编排的工作流模板。`;
+      newRunDialog.showModal();
+    }
+
+    $("btn-harnesses").addEventListener("click", async () => {
+      harnessesDialog.showModal();
+      try {
+        await loadHarnessesIntoDialog();
+      } catch (err) {
+        $("harnesses-summary").textContent = `扫描失败：${err.message}`;
+      }
+    });
+    $("btn-rescan-harnesses").addEventListener("click", () => {
+      loadHarnessesIntoDialog().catch((err) => {
+        $("harnesses-summary").textContent = `扫描失败：${err.message}`;
+      });
+    });
+    harnessesDialog.addEventListener("close", () => {
+      harnessesDialog.returnValue = "";
+    });
   }
 
   function applyPreset(presetId) {
@@ -604,10 +718,18 @@
       }
     });
 
-    const [health, presetsData] = await Promise.all([api("/api/health"), api("/api/presets")]);
+    const [health, presetsData, harnessesData] = await Promise.all([
+      api("/api/health"),
+      api("/api/presets"),
+      api("/api/harnesses").catch(() => ({ summary: {} })),
+    ]);
+    state.workspaceRoot = health.workspace_root || ".";
     $("version-label").textContent = `v${health.version} · Durable Runtime`;
     $("db-path").textContent = health.db_path;
     $("db-path").title = health.db_path;
+    if (harnessesData.summary?.installed_harnesses != null) {
+      $("btn-harnesses").textContent = `本机 Harness (${harnessesData.summary.installed_harnesses})`;
+    }
 
     state.presets = presetsData.presets || [];
     const sel = $("preset-select");
@@ -621,7 +743,9 @@
     if (state.presets.length) applyPreset(state.presets[0].id);
 
     await refreshRuns();
-    state.listTimer = setInterval(refreshRunListOnly, 4000);
+    state.listTimer = setInterval(() => {
+      refreshRunListOnly().catch(() => {});
+    }, 4000);
   }
 
   boot().catch((err) => showToast(`初始化失败：${err.message}`));

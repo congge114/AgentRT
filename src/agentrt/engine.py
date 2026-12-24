@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .harnesses import build_harness_command, load_agent_body, resolve_harness_agent
 from .providers import merge_default_models
 from .router import RouteDecision, call_openai_compatible, select_route
 from .sandbox import ToolSandbox, redact_secrets, restore_fs_snapshot
@@ -406,6 +407,22 @@ class DurableEngine:
                 model_tier=route.tier,
                 model_name=route.endpoint.model,
             )
+        if node.type == "harness":
+            assert node.harness is not None
+            prompt = str(render_value(node.prompt, env))
+            info, agent = resolve_harness_agent(
+                node.harness, node.agent, project_dir=Path(workflow.sandbox.workspace_root).resolve()
+            )
+            body = load_agent_body(Path(agent["path"])) if agent and node.harness != "claude" else None
+            cmd = build_harness_command(
+                node.harness, info["binary_path"], prompt, model=node.model,
+                agent_name=node.agent, agent_body=body, extra_args=node.harness_args,
+            )
+            return _PreparedAttempt(
+                input_data={"harness": node.harness, "agent": node.agent, "prompt": prompt, "cmd": cmd},
+                model_tier=f"harness:{node.harness}",
+                model_name=node.agent or node.model or info.get("default_model") or node.harness,
+            )
         if node.type == "tool":
             return _PreparedAttempt(input_data={"tool": node.tool, "args": render_value(node.args, env)})
         return _PreparedAttempt(input_data={"set_context": render_value(node.set_context, env)})
@@ -424,6 +441,15 @@ class DurableEngine:
                 output_schema=node.output_schema,
             )
             return llm_out["content"], None, llm_out.get("model", prepared.model_name), llm_out.get("usage")
+
+        if node.type == "harness":
+            tool_res = sandbox.execute_harness(
+                prepared.input_data["cmd"],
+                timeout_sec=node.timeout_sec,
+                output_schema=node.output_schema,
+                parse_json=node.expect_json or node.output_schema is not None,
+            )
+            return tool_res.output, None, prepared.model_name, None
 
         if node.type == "tool":
             assert node.tool is not None

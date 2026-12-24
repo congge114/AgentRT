@@ -70,7 +70,7 @@ class EdgeSpec(BaseModel):
 
 
 class NodeSpec(BaseModel):
-    type: Literal["llm", "tool", "human_gate", "router", "parallel", "agent"]
+    type: Literal["llm", "tool", "human_gate", "router", "parallel", "agent", "harness"]
     branches: list[str] = Field(default_factory=list)
     max_concurrency: int = Field(default=4, ge=1, le=32)
     retry: RetrySpec = Field(default_factory=RetrySpec)
@@ -90,6 +90,12 @@ class NodeSpec(BaseModel):
     allowed_tools: list[str] = Field(default_factory=lambda: ["fs_read", "fs_write", "exec"])
     high_risk_tools: list[str] = Field(default_factory=lambda: ["fs_delete"])
 
+    # Harness node fields
+    harness: str | None = None
+    agent: str | None = None
+    model: str | None = None
+    harness_args: list[str] = Field(default_factory=list)
+
     # Tool node fields
     tool: Literal["fs_read", "fs_write", "fs_delete", "exec"] | None = None
     args: dict[str, Any] = Field(default_factory=dict)
@@ -106,6 +112,8 @@ class NodeSpec(BaseModel):
             raise ValueError("LLM node requires 'prompt'")
         if self.type == "agent" and not self.prompt:
             raise ValueError("Agent node requires 'prompt'")
+        if self.type == "harness" and (not self.harness or not self.prompt):
+            raise ValueError("Harness node requires 'harness' and 'prompt'")
         if self.type == "tool" and not self.tool:
             raise ValueError("Tool node requires 'tool'")
         if self.type == "parallel" and not self.branches:

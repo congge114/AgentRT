@@ -113,3 +113,10 @@ def test_desktop_api_providers_and_ollama_scan(tmp_path: Path, monkeypatch) -> N
     scan = client.get("/api/providers/ollama?base_url=http://127.0.0.1:1")
     assert scan.status_code == 200
     assert scan.json()["models"] == []
+
+    # Local harnesses discovery API
+    harnesses_res = client.get("/api/harnesses")
+    assert harnesses_res.status_code == 200
+    h_body = harnesses_res.json()
+    assert "harnesses" in h_body and "summary" in h_body
+    assert any(item["id"] == "codex" for item in h_body["harnesses"])

@@ -9,6 +9,7 @@ from pathlib import Path
 import click
 
 from .engine import DurableEngine, RunResult
+from .harnesses import discover_harnesses
 from .schema import load_workflow
 from .store import SQLiteStore
 
@@ -38,6 +39,28 @@ def _print_result(result: RunResult, db_path: str) -> None:
 @click.group()
 def main() -> None:
     """agentrt: Lightweight CLI-first Durable Agent Runtime."""
+
+
+@main.command()
+@click.option("--project-dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
+              default=".", show_default=True)
+@click.option("--json-output", is_flag=True)
+def harnesses(project_dir: Path, json_output: bool) -> None:
+    """List local coding harnesses, agents and skills."""
+    report = discover_harnesses(project_dir=project_dir.resolve())
+    if json_output:
+        click.echo(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    for info in report["harnesses"]:
+        click.echo(f"{info['id']}  {info['binary_path'] or 'not installed'}")
+        if info["default_model"]:
+            click.echo(f"  Default model  {info['default_model']}")
+        for kind in ("agents", "skills"):
+            for item in info[kind]:
+                click.echo(f"  {kind[:-1]}  {item['name']}  {item['path']}")
+    summary = report["summary"]
+    click.echo(f"{summary['installed_harnesses']} installed, "
+               f"{summary['total_agents']} agents, {summary['total_skills']} skills")
 
 
 @main.command()

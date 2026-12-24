@@ -26,6 +26,9 @@
         <button type="button" class="btn btn-secondary" id="btn-providers" title="配置全局本地 Ollama 与云端模型端点">
           模型设置 / Ollama
         </button>
+        <button type="button" class="btn btn-secondary" id="btn-harnesses" title="自动读取本机已安装的 Codex / Antigravity / Claude 等 Harness 与 Agent">
+          本机 Harness Agent
+        </button>
       </div>
 
       <div class="sidebar-section-head">
@@ -253,6 +256,21 @@
       <footer class="dialog-actions">
         <button type="submit" value="cancel" class="btn btn-secondary">取消</button>
         <button type="submit" value="save" class="btn btn-primary" autofocus>保存全局配置</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Native Modal: Local Harnesses & Discovered Agents -->
+  <dialog id="harnesses-dialog" closedby="any" aria-labelledby="harnesses-title">
+    <form method="dialog" class="dialog-body">
+      <div class="provider-head">
+        <h1 id="harnesses-title">本机 Harness 与 Agent 目录</h1>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-rescan-harnesses">重新扫描</button>
+      </div>
+      <p class="field-hint" id="harnesses-summary">正在扫描本机 Codex / Antigravity / Claude / Gemini / OpenCode 等 Harness…</p>
+      <div class="harness-list" id="harnesses-container"></div>
+      <footer class="dialog-actions">
+        <button type="submit" value="close" class="btn btn-primary" autofocus>关闭</button>
       </footer>
     </form>
   </dialog>

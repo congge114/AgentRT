@@ -22,6 +22,7 @@ def _ensure_macos_path() -> None:
     """Ensure Homebrew/framework Python bins are reachable when launched from Finder."""
     current = os.environ.get("PATH", "")
     extras = [
+        str(Path.home() / ".local" / "bin"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
         "/Library/Frameworks/Python.framework/Versions/Current/bin",
