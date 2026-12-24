@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>AgentRT — Durable Agent Runtime</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Runs navigation">
+      <header class="brand">
+        <div class="brand-mark" aria-hidden="true">A</div>
+        <div>
+          <div class="brand-title">AgentRT</div>
+          <div class="brand-sub" id="version-label">Durable Runtime</div>
+        </div>
+      </header>
+
+      <div class="sidebar-actions">
+        <button type="button" class="btn btn-primary" id="btn-new-run">+ 新建运行</button>
+        <button type="button" class="btn btn-secondary" id="btn-sigkill-demo" title="启动真实子进程并发送 SIGKILL 演示断点续跑">
+          模拟 SIGKILL 强杀
+        </button>
+      </div>
+
+      <div class="sidebar-section-head">
+        <span>最近运行</span>
+        <button type="button" class="btn-ghost" id="btn-refresh" aria-label="刷新列表">刷新</button>
+      </div>
+
+      <ul class="run-list" id="run-list" aria-label="Workflow runs"></ul>
+
+      <footer class="sidebar-footer">
+        <div class="db-label">SQLite WAL</div>
+        <div class="db-path" id="db-path" title="">加载中…</div>
+      </footer>
+    </aside>
+
+    <main class="workspace" id="workspace">
+      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+      <section class="empty-state" id="empty-state">
+        <h2>轻量多 Agent 持久执行引擎</h2>
+        <p>支持 DAG 条件分支、并行多 Agent（Fan-out/Fan-in）、本地/云端模型路由、受限沙盒、HITL 人工审批与崩溃安全 Saga 回滚。</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-primary" id="btn-empty-new">运行内置 Preset Demo</button>
+          <button type="button" class="btn btn-secondary" id="btn-empty-sigkill">体验真实 SIGKILL 强杀续跑</button>
+        </div>
+      </section>
+
+      <section class="run-detail" id="run-detail" hidden>
+        <header class="detail-header">
+          <div class="detail-title-group">
+            <div class="detail-eyebrow">
+              <span class="badge" id="detail-status">running</span>
+              <code id="detail-run-id"></code>
+            </div>
+            <h2 id="detail-workflow-name"></h2>
+          </div>
+
+          <div class="detail-actions">
+            <button type="button" class="btn btn-secondary" id="btn-resume" hidden>断点续跑 Resume</button>
+            <button type="button" class="btn btn-warning" id="btn-open-approval" hidden>处理高危审批</button>
+          </div>
+        </header>
+
+        <div class="alert-banner" id="detail-error" hidden></div>
+
+        <div class="metrics-grid" aria-label="Run metrics">
+          <article class="metric-card">
+            <div class="metric-label">当前节点</div>
+            <div class="metric-value" id="metric-current-node">—</div>
+          </article>
+          <article class="metric-card">
+            <div class="metric-label">累计耗时</div>
+            <div class="metric-value" id="metric-duration">0 ms</div>
+          </article>
+          <article class="metric-card">
+            <div class="metric-label">Token 用量</div>
+            <div class="metric-value" id="metric-tokens">0</div>
+          </article>
+          <article class="metric-card">
+            <div class="metric-label">模型路由分布</div>
+            <div class="metric-value" id="metric-tiers">—</div>
+          </article>
+        </div>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h3>有向图状态（DAG）</h3>
+            <span class="panel-hint">点击节点查看输入 / 输出快照</span>
+          </div>
+          <div class="dag-stage" id="dag-stage"></div>
+        </section>
+
+        <section class="panel" id="inspector-panel" hidden>
+          <div class="panel-header">
+            <h3 id="inspector-title">节点检查器</h3>
+            <button type="button" class="btn-ghost" id="btn-close-inspector">收起</button>
+          </div>
+          <pre class="code-block" id="inspector-body"></pre>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h3 id="timeline-caption">执行与补偿时间线</h3>
+            <span class="panel-hint" id="attempt-count">0 条记录</span>
+          </div>
+          <div tabindex="0" role="region" aria-labelledby="timeline-caption" class="table-wrapper">
+            <table class="attempts-table">
+              <caption class="sr-only">Step execution and compensation attempts</caption>
+              <thead>
+                <tr>
+                  <th scope="col">节点</th>
+                  <th scope="col">类型</th>
+                  <th scope="col">次序</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">模型路由</th>
+                  <th scope="col">耗时</th>
+                  <th scope="col">Tokens</th>
+                  <th scope="col">详情</th>
+                </tr>
+              </thead>
+              <tbody id="attempts-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native Modal: New Workflow Run -->
+  <dialog id="new-run-dialog" closedby="any" aria-labelledby="new-run-title">
+    <form method="dialog" class="dialog-body" id="new-run-form">
+      <h1 id="new-run-title">启动新的持久工作流</h1>
+      <div class="field">
+        <label for="preset-select">快速选择内置示例</label>
+        <select id="preset-select"></select>
+        <p class="field-hint" id="preset-desc"></p>
+      </div>
+      <div class="field">
+        <label for="workflow-yaml">Workflow YAML</label>
+        <textarea id="workflow-yaml" rows="14" spellcheck="false" required></textarea>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="custom-run-id">Run ID（留空自动生成）</label>
+          <input id="custom-run-id" type="text" placeholder="例如：demo_001">
+        </div>
+        <div class="field">
+          <label for="initial-context">初始 Context（JSON）</label>
+          <input id="initial-context" type="text" value="{}">
+        </div>
+      </div>
+      <footer class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary">取消</button>
+        <button type="submit" value="start" class="btn btn-primary" autofocus>启动运行</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Native Modal: HITL Approval Confirmation -->
+  <dialog id="approval-dialog" closedby="closerequest" aria-labelledby="approval-title">
+    <form method="dialog" class="dialog-body">
+      <h1 id="approval-title">高危操作人工审批（HITL）</h1>
+      <p class="approval-meta">节点：<code id="approval-node"></code></p>
+      <div class="approval-summary" id="approval-summary"></div>
+      <div class="field">
+        <label for="approval-comment">审批备注（可选）</label>
+        <input id="approval-comment" type="text" placeholder="例如：已核对目标路径，放行">
+      </div>
+      <footer class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary" autofocus>稍后决定</button>
+        <button type="submit" value="reject" class="btn btn-danger">拒绝并触发回滚</button>
+        <button type="submit" value="approve" class="btn btn-primary">批准并继续执行</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

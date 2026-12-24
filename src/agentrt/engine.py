@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -117,6 +118,8 @@ class DurableEngine:
 
             node = workflow.nodes[node_id]
             context = run["context"]
+            if run["status"] == "waiting_approval":
+                return self._build_result(run_id)
             steps_map: dict[str, Any] = context.setdefault("steps", {})
 
             # If this node already succeeded (e.g., crash edge case), reuse output and advance
@@ -162,12 +165,89 @@ class DurableEngine:
             self.store.mark_running_attempts_interrupted(run_id, node_id=node_id, kind="execute")
 
             # Execute node with retry policy
-            ok, err_msg = self._execute_node_with_retries(
+            execute = (
+                self._execute_parallel_node if node.type == "parallel"
+                else self._execute_node_with_retries
+            )
+            ok, err_msg = execute(
                 run_id, node_id, node, workflow, sandbox, context
             )
             if not ok:
                 self._handle_failure(run_id, workflow, sandbox, err_msg or f"Node '{node_id}' failed")
                 return self._build_result(run_id)
+
+    def _execute_parallel_node(
+        self,
+        run_id: str,
+        node_id: str,
+        node: NodeSpec,
+        workflow: WorkflowSpec,
+        sandbox: ToolSandbox,
+        context: dict[str, Any],
+    ) -> tuple[bool, str | None]:
+        snapshot = copy.deepcopy(context)
+        outputs = {
+            a["node_id"]: a["output"]
+            for a in self.store.get_succeeded_execute_attempts(run_id)
+            if a["node_id"] in node.branches
+        }
+        pending = [b for b in dict.fromkeys(node.branches) if b not in outputs]
+        for b in pending:
+            self.store.mark_running_attempts_interrupted(run_id, node_id=b, kind="execute")
+            branch = workflow.nodes[b]
+            if branch.requires_approval:
+                approval = self.store.get_latest_approval(run_id, b)
+                if approval is None:
+                    summary = self._render_approval_summary(b, branch, snapshot)
+                    self.store.request_approval(run_id, b, summary)
+                    return True, None
+                if approval["status"] == "pending":
+                    self.store.release_run(run_id, status="waiting_approval")
+                    return True, None
+                if approval["status"] == "rejected":
+                    return False, f"Branch '{b}' rejected at approval gate"
+
+        def run_branch(b: str) -> tuple[bool, str | None]:
+            return self._execute_node_with_retries(
+                run_id, b, workflow.nodes[b], workflow, sandbox, copy.deepcopy(snapshot),
+                branch=True,
+            )
+
+        if pending:
+            with ThreadPoolExecutor(max_workers=min(node.max_concurrency, len(pending))) as pool:
+                results = list(pool.map(run_branch, pending))
+            for b, (ok, error) in zip(pending, results):
+                if not ok:
+                    return False, f"Branch '{b}' failed: {error}"
+                outputs[b] = self.store.list_attempts(run_id, node_id=b, kind="execute")[-1]["output"]
+
+        parallel_output = {b: outputs[b] for b in node.branches}
+        attempts = self.store.list_attempts(run_id, node_id=node_id, kind="execute")
+        attempt_id = self.store.start_attempt(
+            AttemptStart(run_id, node_id, "execute", len(attempts) + 1, {"branches": node.branches})
+        )
+        started = time.monotonic()
+        try:
+            validate_output_schema(parallel_output, node.output_schema)
+            snapshot["steps"].update(parallel_output)
+            snapshot["steps"][node_id] = parallel_output
+            next_node = self._select_next_node(node, snapshot, parallel_output)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            self.store.fail_attempt(attempt_id, error, duration_ms=int((time.monotonic() - started) * 1000))
+            return False, error
+        self.store.complete_attempt_and_advance(
+            StepCompletion(
+                attempt_id=attempt_id,
+                run_id=run_id,
+                output_data=parallel_output,
+                new_context=snapshot,
+                next_node_id=next_node,
+                run_status="running" if next_node is not None else "succeeded",
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        )
+        return True, None
 
     def _prepare_attempt(
         self,
@@ -194,7 +274,7 @@ class DurableEngine:
     @staticmethod
     def _invoke_node(
         node: NodeSpec, prepared: _PreparedAttempt, sandbox: ToolSandbox
-    ) -> tuple[Any, dict[str, Any] | None, str | None]:
+    ) -> tuple[Any, dict[str, Any] | None, str | None, dict[str, Any] | None]:
         if node.type == "llm":
             assert prepared.route is not None
             llm_out = call_openai_compatible(
@@ -204,7 +284,7 @@ class DurableEngine:
                 expect_json=node.expect_json,
                 output_schema=node.output_schema,
             )
-            return llm_out["content"], None, llm_out.get("model", prepared.model_name)
+            return llm_out["content"], None, llm_out.get("model", prepared.model_name), llm_out.get("usage")
 
         if node.type == "tool":
             assert node.tool is not None
@@ -215,12 +295,12 @@ class DurableEngine:
                 output_schema=node.output_schema,
                 capture_rollback=node.auto_rollback,
             )
-            return tool_res.output, tool_res.rollback_meta, None
+            return tool_res.output, tool_res.rollback_meta, None, None
 
         updates = prepared.input_data.get("set_context", {})
         output_data = {"status": "ok", "updated": updates}
         validate_output_schema(output_data, node.output_schema)
-        return output_data, None, None
+        return output_data, None, None, None
 
     def _execute_node_with_retries(
         self,
@@ -230,6 +310,8 @@ class DurableEngine:
         workflow: WorkflowSpec,
         sandbox: ToolSandbox,
         context: dict[str, Any],
+        *,
+        branch: bool = False,
     ) -> tuple[bool, str | None]:
         while True:
             attempts = self.store.list_attempts(run_id, node_id=node_id, kind="execute")
@@ -242,7 +324,15 @@ class DurableEngine:
                 return False, f"Node '{node_id}' exceeded max crash recovery limit"
 
             failed_tier = failed[-1]["model_tier"] if failed else None
-            prepared = self._prepare_attempt(node, workflow, context, failed_tier)
+            try:
+                prepared = self._prepare_attempt(node, workflow, context, failed_tier)
+            except Exception as exc:
+                if not branch:
+                    raise
+                prepared = _PreparedAttempt(input_data={})
+                preparation_error = exc
+            else:
+                preparation_error = None
 
             # Persist 'running' BEFORE executing side effects
             attempt_id = self.store.start_attempt(
@@ -257,13 +347,18 @@ class DurableEngine:
                 )
             )
 
+            started = time.monotonic()
             try:
-                output_data, rollback_meta, model_name = self._invoke_node(node, prepared, sandbox)
+                if preparation_error is not None:
+                    raise preparation_error
+                output_data, rollback_meta, model_name, usage = self._invoke_node(node, prepared, sandbox)
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
                 self.store.fail_attempt(
                     attempt_id,
                     err_msg,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    usage=getattr(exc, "usage", None),
                     model_tier=prepared.model_tier,
                     model_name=prepared.model_name,
                 )
@@ -272,6 +367,15 @@ class DurableEngine:
                 if node.retry.backoff_sec > 0:
                     time.sleep(node.retry.backoff_sec)
                 continue
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            if branch:
+                self.store.complete_branch_attempt(
+                    attempt_id, output_data, rollback_meta=rollback_meta,
+                    model_tier=prepared.model_tier, model_name=model_name or prepared.model_name,
+                    duration_ms=duration_ms, usage=usage,
+                )
+                return True, None
 
             new_context = copy.deepcopy(context)
             if node.type in ("router", "human_gate") and isinstance(
@@ -292,6 +396,8 @@ class DurableEngine:
                     run_status="running" if next_node is not None else "succeeded",
                     model_tier=prepared.model_tier,
                     model_name=model_name or prepared.model_name,
+                    duration_ms=duration_ms,
+                    usage=usage,
                 )
             )
             return True, None
@@ -436,8 +542,10 @@ class DurableEngine:
         run = self.store.get_run(run_id)
         assert run is not None
         pending = None
-        if run["status"] == "waiting_approval" and run["current_node_id"]:
-            pending = self.store.get_latest_approval(run_id, run["current_node_id"])
+        if run["status"] == "waiting_approval":
+            pending = self.store.get_pending_approval(run_id)
+            if pending is None and run["current_node_id"]:
+                pending = self.store.get_latest_approval(run_id, run["current_node_id"])
         return RunResult(
             run_id=run["id"],
             status=run["status"],

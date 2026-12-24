@@ -21,12 +21,22 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+app = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "pywebview>=5.0",
+    "pyinstaller>=6.0",
+]
 
 [project.scripts]
 agentrt = "agentrt.cli:main"
+agentrt-app = "agentrt.desktop:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+agentrt = ["ui/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

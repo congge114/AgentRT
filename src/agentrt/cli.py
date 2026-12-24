@@ -107,30 +107,28 @@ def reject(run_id: str, db_path: str, comment: str | None, do_resume: bool) -> N
 def status(run_id: str, db_path: str, as_json: bool) -> None:
     """Inspect a run's status, step attempts, and approvals."""
     store = SQLiteStore(db_path)
-    run_row = store.get_run(run_id)
-    if run_row is None:
+    summary = store.get_run_summary(run_id)
+    if summary is None:
         click.echo(f"Run '{run_id}' not found", err=True)
         sys.exit(1)
-    attempts = store.list_attempts(run_id)
-    approvals = store.list_approvals(run_id)
     if as_json:
-        click.echo(
-            json.dumps(
-                {"run": run_row, "attempts": attempts, "approvals": approvals},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        click.echo(json.dumps(summary, ensure_ascii=False, indent=2))
         return
+    run_row = summary["run"]
+    attempts = summary["attempts"]
+    approvals = summary["approvals"]
+    metrics = summary["metrics"]
     click.echo(f"run_id: {run_row['id']}  workflow: {run_row['workflow_name']}  status: {run_row['status']}")
     click.echo(f"current_node: {run_row['current_node_id']}")
     if run_row["error"]:
         click.echo(f"error: {run_row['error']}")
+    click.echo(f"total_duration_ms: {metrics['total_duration_ms']}  total_tokens: {metrics['total_tokens']}")
     click.echo("attempts:")
     for att in attempts:
         route_info = f" [{att['model_tier']}:{att['model_name']}]" if att["model_tier"] else ""
         click.echo(
             f"  - {att['node_id']} ({att['kind']} #{att['attempt_no']}): {att['status']}{route_info}"
+            f"  duration_ms: {att['duration_ms']}"
         )
     if approvals:
         click.echo("approvals:")
@@ -148,6 +146,17 @@ def list_runs(db_path: str, limit: int) -> None:
         click.echo(
             f"{row['id']}  {row['status']:<16}  {row['workflow_name']}  node={row['current_node_id']}"
         )
+
+
+@main.command()
+@click.option("--db", "db_path", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--port", default=0, show_default=True, help="Port for local UI server (0 = auto).")
+@click.option("--browser", is_flag=True, help="Open in default web browser instead of native window.")
+def ui(db_path: str, port: int, browser: bool) -> None:
+    """Launch the AgentRT desktop visual console."""
+    from .desktop import launch_desktop
+
+    launch_desktop(db_path=db_path, port=port, open_browser=browser)
 
 
 if __name__ == "__main__":

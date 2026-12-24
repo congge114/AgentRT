@@ -67,7 +67,9 @@ class EdgeSpec(BaseModel):
 
 
 class NodeSpec(BaseModel):
-    type: Literal["llm", "tool", "human_gate", "router"]
+    type: Literal["llm", "tool", "human_gate", "router", "parallel"]
+    branches: list[str] = Field(default_factory=list)
+    max_concurrency: int = Field(default=4, ge=1, le=32)
     retry: RetrySpec = Field(default_factory=RetrySpec)
     requires_approval: bool = False
     approval_summary: str | None = None
@@ -98,6 +100,8 @@ class NodeSpec(BaseModel):
             raise ValueError("LLM node requires 'prompt'")
         if self.type == "tool" and not self.tool:
             raise ValueError("Tool node requires 'tool'")
+        if self.type == "parallel" and not self.branches:
+            raise ValueError("Parallel node requires non-empty 'branches'")
         if self.type == "human_gate":
             self.requires_approval = True
         if self.output_schema is not None and self.type == "llm":
@@ -119,6 +123,11 @@ class WorkflowSpec(BaseModel):
         if self.entry not in self.nodes:
             raise ValueError(f"Entry node '{self.entry}' not found in nodes")
         for node_id, node in self.nodes.items():
+            if node.type == "parallel":
+                for branch_id in node.branches:
+                    branch = self.nodes.get(branch_id)
+                    if branch is None or branch.type in ("parallel", "human_gate"):
+                        raise ValueError(f"Node '{node_id}' has invalid branch '{branch_id}'")
             for edge in node.edges:
                 if edge.to not in self.nodes:
                     raise ValueError(

@@ -20,6 +20,10 @@ SET status = ?,
     error = COALESCE(?, error),
     model_tier = COALESCE(?, model_tier),
     model_name = COALESCE(?, model_name),
+    duration_ms = COALESCE(?, duration_ms),
+    prompt_tokens = COALESCE(?, prompt_tokens),
+    completion_tokens = COALESCE(?, completion_tokens),
+    total_tokens = COALESCE(?, total_tokens),
     finished_at = ?
 WHERE id = ?
 """
@@ -47,6 +51,9 @@ class StepCompletion:
     rollback_meta: dict[str, Any] | None = None
     model_tier: str | None = None
     model_name: str | None = None
+    duration_ms: int | None = None
+    usage: dict[str, Any] | None = None
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -76,6 +83,10 @@ CREATE TABLE IF NOT EXISTS step_attempts (
                        )),
     model_tier         TEXT,
     model_name         TEXT,
+    duration_ms        INTEGER,
+    prompt_tokens      INTEGER,
+    completion_tokens  INTEGER,
+    total_tokens       INTEGER,
     input_json         TEXT,
     output_json        TEXT,
     rollback_meta_json TEXT,
@@ -156,6 +167,7 @@ def _build_attempt_where(
 def _finish_attempt_row(
     conn: sqlite3.Connection, attempt_id: int, status: str, fields: dict[str, Any]
 ) -> None:
+    usage = fields.get("usage") or {}
     conn.execute(
         _FINISH_ATTEMPT_SQL,
         (
@@ -165,6 +177,10 @@ def _finish_attempt_row(
             fields.get("error"),
             fields.get("model_tier"),
             fields.get("model_name"),
+            fields.get("duration_ms"),
+            usage.get("prompt_tokens"),
+            usage.get("completion_tokens"),
+            usage.get("total_tokens"),
             fields["finished_at"],
             attempt_id,
         ),
@@ -211,6 +227,11 @@ class SQLiteStore:
             conn.executescript(SCHEMA_SQL)
         finally:
             conn.close()
+        with self._tx(immediate=True) as conn:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(step_attempts)")}
+            for name in ("duration_ms", "prompt_tokens", "completion_tokens", "total_tokens"):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE step_attempts ADD COLUMN {name} INTEGER")
 
     # --- Runs ---
 
@@ -246,6 +267,33 @@ class SQLiteStore:
             return self._decode_run(row)
         finally:
             conn.close()
+
+    def get_run_summary(self, run_id: str) -> dict[str, Any] | None:
+        run = self.get_run(run_id)
+        if run is None:
+            return None
+        attempts = self.list_attempts(run_id)
+        tier_counts: dict[str, int] = {}
+        for attempt in attempts:
+            tier = attempt["model_tier"]
+            if tier:
+                tier_counts[tier] = tier_counts.get(tier, 0) + 1
+
+        def total(field: str) -> int:
+            return sum(a[field] or 0 for a in attempts)
+
+        return {
+            "run": run,
+            "attempts": attempts,
+            "approvals": self.list_approvals(run_id),
+            "metrics": {
+                "total_duration_ms": total("duration_ms"),
+                "total_prompt_tokens": total("prompt_tokens"),
+                "total_completion_tokens": total("completion_tokens"),
+                "total_tokens": total("total_tokens"),
+                "tier_counts": tier_counts,
+            },
+        }
 
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         conn = self._connect()
@@ -383,6 +431,8 @@ class SQLiteStore:
                     "rollback_meta": completion.rollback_meta,
                     "model_tier": completion.model_tier,
                     "model_name": completion.model_name,
+                    "duration_ms": completion.duration_ms,
+                    "usage": completion.usage,
                     "finished_at": now,
                 },
             )
@@ -415,6 +465,33 @@ class SQLiteStore:
                 {"output_data": output_data, "finished_at": _utc_now()},
             )
 
+    def complete_branch_attempt(
+        self,
+        attempt_id: int,
+        output_data: Any,
+        *,
+        rollback_meta: dict[str, Any] | None = None,
+        model_tier: str | None = None,
+        model_name: str | None = None,
+        duration_ms: int | None = None,
+        usage: dict[str, Any] | None = None,
+    ) -> None:
+        with self._tx(immediate=True) as conn:
+            _finish_attempt_row(
+                conn,
+                attempt_id,
+                "succeeded",
+                {
+                    "output_data": output_data,
+                    "rollback_meta": rollback_meta,
+                    "model_tier": model_tier,
+                    "model_name": model_name,
+                    "duration_ms": duration_ms,
+                    "usage": usage,
+                    "finished_at": _utc_now(),
+                },
+            )
+
     def fail_attempt(
         self,
         attempt_id: int,
@@ -422,6 +499,8 @@ class SQLiteStore:
         *,
         model_tier: str | None = None,
         model_name: str | None = None,
+        duration_ms: int | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> None:
         with self._tx(immediate=True) as conn:
             _finish_attempt_row(
@@ -432,6 +511,8 @@ class SQLiteStore:
                     "error": error,
                     "model_tier": model_tier,
                     "model_name": model_name,
+                    "duration_ms": duration_ms,
+                    "usage": usage,
                     "finished_at": _utc_now(),
                 },
             )
@@ -462,6 +543,10 @@ class SQLiteStore:
             "status": row["status"],
             "model_tier": row["model_tier"],
             "model_name": row["model_name"],
+            "duration_ms": row["duration_ms"],
+            "prompt_tokens": row["prompt_tokens"],
+            "completion_tokens": row["completion_tokens"],
+            "total_tokens": row["total_tokens"],
             "input": _loads(row["input_json"]),
             "output": _loads(row["output_json"]),
             "rollback_meta": _loads(row["rollback_meta_json"]),
@@ -499,6 +584,21 @@ class SQLiteStore:
                 ORDER BY id DESC LIMIT 1
                 """,
                 (run_id, node_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def get_pending_approval(self, run_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM approvals
+                WHERE run_id = ? AND status = 'pending'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (run_id,),
             ).fetchone()
             return dict(row) if row is not None else None
         finally:
