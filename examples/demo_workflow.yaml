@@ -1,0 +1,57 @@
+name: demo-durable-agent
+entry: triage
+rollback_on_failure: true
+
+models:
+  local:
+    base_url: http://127.0.0.1:11434/v1
+    model: qwen2.5:7b
+    timeout_sec: 30
+  cloud:
+    base_url: https://api.openai.com/v1
+    model: gpt-4o-mini
+    api_key_env: OPENAI_API_KEY
+    timeout_sec: 60
+
+routing:
+  local_max_chars: 2000
+
+sandbox:
+  workspace_root: ./demo_workspace
+  allowed_commands: ["python3", "git"]
+  allowed_env: ["PATH", "HOME", "LANG"]
+  default_timeout_sec: 15
+
+nodes:
+  triage:
+    type: llm
+    tier: auto
+    complexity: low
+    prompt: "Classify the user task '{{ context.task }}' and return JSON {\"risk\": \"low\"|\"high\", \"filename\": \"...\", \"content\": \"...\"}."
+    retry:
+      max_attempts: 2
+    escalate_to_cloud_on_retry: true
+    output_schema:
+      type: object
+      required: ["risk", "filename", "content"]
+      properties:
+        risk: { type: string, enum: ["low", "high"] }
+        filename: { type: string }
+        content: { type: string }
+    edges:
+      - to: approve_high_risk
+        when: "steps.triage.risk == 'high'"
+      - to: write_artifact
+
+  approve_high_risk:
+    type: human_gate
+    approval_summary: "High-risk write to {{ steps.triage.filename }} requested. Approve?"
+    edges:
+      - to: write_artifact
+
+  write_artifact:
+    type: tool
+    tool: fs_write
+    args:
+      path: "{{ steps.triage.filename }}"
+      content: "{{ steps.triage.content }}"
