@@ -23,6 +23,7 @@
     <symbol id="ic-square" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/></symbol>
     <symbol id="ic-play" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5a2 2 0 0 1 3-1.73l12 7a2 2 0 0 1 0 3.46l-12 7A2 2 0 0 1 5 19z"/></symbol>
     <symbol id="ic-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="14" height="14" rx="2"/><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2"/></symbol>
+    <symbol id="ic-arrow-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-7-7 7 7-7 7"/></symbol>
     <symbol id="ic-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></symbol>
     <symbol id="ic-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2m4 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m5 4v8m4-8v8"/></symbol>
     <symbol id="ic-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2Z"/></symbol>
@@ -87,157 +88,165 @@
     </aside>
 
     <main class="workspace" id="workspace">
-      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+      <div class="home-stage">
+        <section id="home-composer" aria-labelledby="new-run-title">
+          <header class="composer-heading">
+            <span class="home-eyebrow">AgentRT · Durable Multi-Agent Runtime</span>
+            <h1 id="new-run-title">交给你的 Agent 团队</h1>
+            <p>一句话拆解多路任务，断点可续跑，高危先确认</p>
+          </header>
+          <div class="mode-tabs" role="tablist" aria-label="创建模式">
+            <button type="button" class="tab-btn active" id="tab-simple" aria-controls="pane-simple" role="tab" aria-selected="true">简单模式</button>
+            <button type="button" class="tab-btn" id="tab-preset" aria-controls="pane-preset" role="tab" aria-selected="false">演示模板</button>
+            <button type="button" class="tab-btn" id="tab-yaml" aria-controls="pane-yaml" role="tab" aria-selected="false">高级 YAML</button>
+          </div>
+          <form class="composer-box" id="new-run-form">
+            <div id="pane-simple" role="tabpanel" aria-labelledby="tab-simple">
+              <div class="composer-top">
+                <div class="dispatch-mode-bar" role="radiogroup" aria-label="协作方式">
+                  <span class="seg-thumb" aria-hidden="true"></span>
+                  <button type="button" class="dispatch-pill active" id="mode-auto-team" role="radio" aria-checked="true">
+                    <svg class="icon" aria-hidden="true"><use href="#ic-network"/></svg>自动多 Agent 协作
+                  </button>
+                  <button type="button" class="dispatch-pill" id="mode-single" role="radio" aria-checked="false">
+                    <svg class="icon" aria-hidden="true"><use href="#ic-user"/></svg>单 Agent 执行
+                  </button>
+                </div>
+                <div class="platform-pills" id="simple-platform-pills" role="radiogroup" aria-label="选择运行平台"></div>
+              </div>
+              <p class="sr-only" id="simple-executor-hint"></p>
+              <textarea id="simple-prompt" rows="4" aria-label="任务目标" aria-describedby="simple-executor-hint" placeholder="描述你想完成的目标，例如：审查当前项目的架构与隐患，并行分析后给出修改清单…"></textarea>
+              <div class="field" id="simple-custom-model-wrap" hidden>
+                <input id="simple-custom-model" type="text" aria-label="自定义模型名" placeholder="输入自定义模型名">
+              </div>
+              <div class="field" id="workspace-editor" hidden>
+                <label for="simple-workspace">工作目录</label>
+                <div class="inline-input-btn">
+                  <input id="simple-workspace" type="text" spellcheck="false">
+                  <button type="button" id="btn-apply-workspace" class="btn btn-secondary btn-sm">完成</button>
+                </div>
+              </div>
+            </div>
+            <!-- Tab 2: One-click Presets -->
+            <div id="pane-preset" class="tab-pane" role="tabpanel" aria-labelledby="tab-preset" hidden>
+              <div class="field">
+                <label for="preset-select">选择一个内置体验模板（无需配置 API Key）</label>
+                <select id="preset-select"></select>
+                <p class="field-hint" id="preset-desc"></p>
+              </div>
+            </div>
 
-      <section id="home-composer" aria-labelledby="new-run-title">
-        <header class="composer-heading">
-          <h1 id="new-run-title">交给你的 Agent 团队</h1>
-          <p>一句话拆解多路任务，断点可续跑，高危先确认</p>
-        </header>
-        <div class="mode-tabs" role="tablist" aria-label="创建模式">
-          <button type="button" class="tab-btn active" id="tab-simple" aria-controls="pane-simple" role="tab" aria-selected="true">简单模式</button>
-          <button type="button" class="tab-btn" id="tab-preset" aria-controls="pane-preset" role="tab" aria-selected="false">演示模板</button>
-          <button type="button" class="tab-btn" id="tab-yaml" aria-controls="pane-yaml" role="tab" aria-selected="false">高级 YAML</button>
-        </div>
-        <form class="composer-box" id="new-run-form">
-          <div id="pane-simple" role="tabpanel" aria-labelledby="tab-simple">
-            <div class="composer-top">
-              <div class="dispatch-mode-bar" role="radiogroup" aria-label="协作方式">
-                <button type="button" class="dispatch-pill active" id="mode-auto-team" role="radio" aria-checked="true">
-                  <svg class="icon" aria-hidden="true"><use href="#ic-network"/></svg>自动多 Agent 协作
+            <!-- Tab 3: Power-user YAML Editor -->
+            <div id="pane-yaml" class="tab-pane" role="tabpanel" aria-labelledby="tab-yaml" hidden>
+              <div class="field">
+                <label for="workflow-yaml">工作流配置（YAML）</label>
+                <textarea id="workflow-yaml" rows="13" spellcheck="false"></textarea>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="custom-run-id">自定义任务编号（可选）</label>
+                  <input id="custom-run-id" type="text" placeholder="留空自动生成">
+                </div>
+                <div class="field">
+                  <label for="initial-context">初始变量（JSON）</label>
+                  <input id="initial-context" type="text" value="{}">
+                </div>
+              </div>
+            </div>
+            <div class="composer-actions">
+              <div id="simple-controls">
+                <div class="control-pair">
+                  <select id="simple-model-select" aria-label="模型"></select>
+                  <button type="button" class="btn-ghost" id="btn-refresh-models" title="刷新模型" aria-label="刷新模型"><svg class="icon" aria-hidden="true"><use href="#ic-refresh"/></svg></button>
+                </div>
+                <button type="button" class="control-chip" id="btn-toggle-roster" aria-controls="simple-team-roster-wrap" aria-expanded="false">
+                  <svg class="icon" aria-hidden="true"><use href="#ic-network"/></svg><span id="roster-count">团队 · 0 人</span><svg class="icon chevron" aria-hidden="true"><use href="#ic-down"/></svg>
                 </button>
-                <button type="button" class="dispatch-pill" id="mode-single" role="radio" aria-checked="false">
-                  <svg class="icon" aria-hidden="true"><use href="#ic-user"/></svg>单 Agent 执行
+                <select id="simple-agent-select" class="control-chip" aria-label="选择 Agent 或技能" hidden></select>
+                <div class="control-pair">
+                  <button type="button" id="btn-pick-workspace" aria-label="选择工作目录"><svg class="icon" aria-hidden="true"><use href="#ic-folder"/></svg><span id="workspace-name">工作目录</span></button>
+                  <button type="button" class="btn-ghost" id="btn-edit-workspace" aria-label="手动编辑路径" title="手动编辑路径" aria-controls="workspace-editor" aria-expanded="false"><svg class="icon chevron" aria-hidden="true"><use href="#ic-down"/></svg></button>
+                </div>
+                <button type="button" class="control-chip" id="btn-toggle-options" aria-controls="composer-options-drawer" aria-expanded="false">
+                  <svg class="icon" aria-hidden="true"><use href="#ic-sliders-h"/></svg>选项<span id="options-count" hidden></span>
                 </button>
               </div>
-              <div class="platform-pills" id="simple-platform-pills" role="radiogroup" aria-label="选择运行平台"></div>
+              <button type="submit" id="btn-start-task" class="btn btn-primary" disabled>开始执行 <kbd class="kbd">⌘↵</kbd></button>
             </div>
-            <p class="sr-only" id="simple-executor-hint"></p>
-            <textarea id="simple-prompt" rows="4" aria-label="任务目标" aria-describedby="simple-executor-hint" placeholder="描述你想完成的目标，例如：审查当前项目的架构与隐患，并行分析后给出修改清单…"></textarea>
-            <div class="field" id="simple-custom-model-wrap" hidden>
-              <input id="simple-custom-model" type="text" aria-label="自定义模型名" placeholder="输入自定义模型名">
-            </div>
-            <div class="field" id="workspace-editor" hidden>
-              <label for="simple-workspace">工作目录</label>
-              <div class="inline-input-btn">
-                <input id="simple-workspace" type="text" spellcheck="false">
-                <button type="button" id="btn-apply-workspace" class="btn btn-secondary btn-sm">完成</button>
-              </div>
-            </div>
-          </div>
-          <!-- Tab 2: One-click Presets -->
-          <div id="pane-preset" class="tab-pane" role="tabpanel" aria-labelledby="tab-preset" hidden>
-            <div class="field">
-              <label for="preset-select">选择一个内置体验模板（无需配置 API Key）</label>
-              <select id="preset-select"></select>
-              <p class="field-hint" id="preset-desc"></p>
-            </div>
-          </div>
-
-          <!-- Tab 3: Power-user YAML Editor -->
-          <div id="pane-yaml" class="tab-pane" role="tabpanel" aria-labelledby="tab-yaml" hidden>
-            <div class="field">
-              <label for="workflow-yaml">工作流配置（YAML）</label>
-              <textarea id="workflow-yaml" rows="13" spellcheck="false"></textarea>
-            </div>
-            <div class="field-row">
-              <div class="field">
-                <label for="custom-run-id">自定义任务编号（可选）</label>
-                <input id="custom-run-id" type="text" placeholder="留空自动生成">
-              </div>
-              <div class="field">
-                <label for="initial-context">初始变量（JSON）</label>
-                <input id="initial-context" type="text" value="{}">
-              </div>
-            </div>
-          </div>
-          <div class="composer-actions">
-            <div id="simple-controls">
-              <div class="control-pair">
-                <select id="simple-model-select" aria-label="模型"></select>
-                <button type="button" class="btn-ghost" id="btn-refresh-models" title="刷新模型" aria-label="刷新模型"><svg class="icon" aria-hidden="true"><use href="#ic-refresh"/></svg></button>
-              </div>
-              <button type="button" class="control-chip" id="btn-toggle-roster" aria-controls="simple-team-roster-wrap" aria-expanded="false">
-                <svg class="icon" aria-hidden="true"><use href="#ic-network"/></svg><span id="roster-count">团队 · 0 人</span><svg class="icon chevron" aria-hidden="true"><use href="#ic-down"/></svg>
-              </button>
-              <select id="simple-agent-select" class="control-chip" aria-label="选择 Agent 或技能" hidden></select>
-              <div class="control-pair">
-                <button type="button" id="btn-pick-workspace" aria-label="选择工作目录"><svg class="icon" aria-hidden="true"><use href="#ic-folder"/></svg><span id="workspace-name">工作目录</span></button>
-                <button type="button" class="btn-ghost" id="btn-edit-workspace" aria-label="手动编辑路径" title="手动编辑路径" aria-controls="workspace-editor" aria-expanded="false"><svg class="icon chevron" aria-hidden="true"><use href="#ic-down"/></svg></button>
-              </div>
-              <label class="control-chip" title="确认后再执行任务">
-                <input type="checkbox" id="simple-need-approval"><span id="simple-approval-label">拆完先确认</span>
-              </label>
-              <label class="control-chip" title="失败时仅回滚沙盒内有记录的文件和可补偿步骤，外部 CLI 的改动需要自行核对。">
-                <input type="checkbox" id="simple-auto-rollback" checked>沙盒回滚
-              </label>
-              <button type="button" class="control-chip" id="btn-toggle-options" aria-controls="composer-options-drawer" aria-expanded="false">
-                <svg class="icon" aria-hidden="true"><use href="#ic-sliders-h"/></svg>高级选项
-              </button>
-            </div>
-            <button type="submit" id="btn-start-task" class="btn btn-primary" disabled>开始执行 <kbd class="kbd">⌘↵</kbd></button>
-          </div>
-          <div id="composer-options-drawer" hidden>
-            <div class="field">
-              <label class="roster-item"><input type="checkbox" id="simple-isolate-worktrees" disabled>Git Worktree 隔离并行改动</label>
-              <span class="field-hint" id="workspace-git-badge" role="status"></span>
-            </div>
-            <div class="field">
-              <div class="label-with-action">
-                <label for="simple-verify-cmd">自动验收命令</label>
-                <select id="simple-verify-retries" aria-label="验收失败自修次数">
-                  <option value="0">0 次自修</option>
-                  <option value="1">1 次自修</option>
-                  <option value="2">2 次自修</option>
-                </select>
-              </div>
-              <input id="simple-verify-cmd" type="text" spellcheck="false" placeholder="例如：pytest -q 或 npm test">
-            </div>
-            <div class="field-row">
-              <div class="field">
-                <label for="simple-budget-tokens">Token 上限</label>
-                <input id="simple-budget-tokens" type="number" min="1" step="1" placeholder="不限">
-              </div>
-              <div class="field">
-                <label for="simple-budget-steps">最大步数</label>
-                <input id="simple-budget-steps" type="number" min="1" step="1" placeholder="不限">
-              </div>
-            </div>
-          </div>
-          <div id="simple-team-roster-wrap" inert>
-            <div class="drawer-clip">
-              <div class="field roster-content">
-                <div class="label-with-action">
-                  <strong>团队预设</strong>
-                  <button type="button" class="btn-ghost" id="btn-save-team-preset"><svg class="icon" aria-hidden="true"><use href="#ic-plus"/></svg>保存预设</button>
-                </div>
-                <div class="inline-input-btn" id="preset-name-row" hidden>
-                  <input type="text" id="team-preset-name" placeholder="团队预设名称" aria-label="团队预设名称">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-confirm-team-preset">保存</button>
-                </div>
-                <div id="team-presets-bar" aria-label="团队预设"></div>
-                <div class="roster-grid" id="simple-team-roster"></div>
-                <div class="label-with-action">
-                  <label>最多拆成
-                    <select id="simple-max-subtasks">
-                      <option value="2">2 个子任务</option>
-                      <option value="3" selected>3 个子任务</option>
-                      <option value="4">4 个子任务</option>
-                      <option value="6">6 个子任务</option>
-                    </select>
-                  </label>
-                  <button type="button" class="btn-ghost" id="btn-simple-add-agent"><svg class="icon" aria-hidden="true"><use href="#ic-plus"/></svg>添加已有 Agent</button>
+            <div id="composer-options-drawer" class="anim-drawer" inert>
+              <div class="drawer-inner">
+                <div class="options-content">
+                  <div class="field option-safety">
+                    <label class="roster-item" title="确认后再执行任务">
+                      <input type="checkbox" id="simple-need-approval"><span id="simple-approval-label">拆完先确认</span>
+                    </label>
+                    <label class="roster-item" title="失败时仅回滚沙盒内有记录的文件和可补偿步骤，外部 CLI 的改动需要自行核对。">
+                      <input type="checkbox" id="simple-auto-rollback" checked>沙盒回滚
+                    </label>
+                    <label class="roster-item"><input type="checkbox" id="simple-isolate-worktrees" disabled>Git Worktree 隔离并行改动</label>
+                    <span class="field-hint" id="workspace-git-badge" role="status"></span>
+                  </div>
+                  <div class="field">
+                    <div class="label-with-action">
+                      <label for="simple-verify-cmd">自动验收命令</label>
+                      <select id="simple-verify-retries" aria-label="验收失败自修次数">
+                        <option value="0">0 次自修</option>
+                        <option value="1">1 次自修</option>
+                        <option value="2">2 次自修</option>
+                      </select>
+                    </div>
+                    <input id="simple-verify-cmd" type="text" spellcheck="false" placeholder="例如：pytest -q 或 npm test">
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label for="simple-budget-tokens">Token 上限</label>
+                      <input id="simple-budget-tokens" type="number" min="1" step="1" placeholder="不限">
+                    </div>
+                    <div class="field">
+                      <label for="simple-budget-steps">最大步数</label>
+                      <input id="simple-budget-steps" type="number" min="1" step="1" placeholder="不限">
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
+            <div id="simple-team-roster-wrap" inert>
+              <div id="team-roster-drawer" class="anim-drawer">
+                <div class="drawer-inner">
+                  <div class="field roster-content">
+                    <div class="label-with-action">
+                      <strong>团队预设</strong>
+                      <button type="button" class="btn-ghost" id="btn-save-team-preset"><svg class="icon" aria-hidden="true"><use href="#ic-plus"/></svg>保存预设</button>
+                    </div>
+                    <div class="inline-input-btn" id="preset-name-row" hidden>
+                      <input type="text" id="team-preset-name" placeholder="团队预设名称" aria-label="团队预设名称">
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-confirm-team-preset">保存</button>
+                    </div>
+                    <div id="team-presets-bar" aria-label="团队预设"></div>
+                    <div class="roster-grid" id="simple-team-roster"></div>
+                    <div class="label-with-action">
+                      <label>最多拆成
+                        <select id="simple-max-subtasks">
+                          <option value="2">2 个子任务</option>
+                          <option value="3" selected>3 个子任务</option>
+                          <option value="4">4 个子任务</option>
+                          <option value="6">6 个子任务</option>
+                        </select>
+                      </label>
+                      <button type="button" class="btn-ghost" id="btn-simple-add-agent"><svg class="icon" aria-hidden="true"><use href="#ic-plus"/></svg>添加已有 Agent</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </form>
+          <div class="quick-actions starter-chips">
+            <button type="button" id="btn-empty-new"><svg class="icon" aria-hidden="true"><use href="#ic-file-text"/></svg>审查当前目录代码并列改进清单<svg class="icon chip-arrow" aria-hidden="true"><use href="#ic-arrow-right"/></svg></button>
+            <button type="button" id="btn-empty-hitl" disabled><svg class="icon" aria-hidden="true"><use href="#ic-shield"/></svg>体验「先确认再执行」审批流<svg class="icon chip-arrow" aria-hidden="true"><use href="#ic-arrow-right"/></svg></button>
+            <button type="button" id="btn-empty-sigkill"><svg class="icon" aria-hidden="true"><use href="#ic-rotate-ccw"/></svg>体验「进程强杀后断点续跑」<svg class="icon chip-arrow" aria-hidden="true"><use href="#ic-arrow-right"/></svg></button>
           </div>
-        </form>
-        <div class="quick-actions">
-          <button type="button" id="btn-empty-new"><svg class="icon" aria-hidden="true"><use href="#ic-file-text"/></svg>审查当前目录代码并列改进清单</button>
-          <button type="button" id="btn-empty-hitl" disabled><svg class="icon" aria-hidden="true"><use href="#ic-shield"/></svg>体验「先确认再执行」审批流</button>
-          <button type="button" id="btn-empty-sigkill"><svg class="icon" aria-hidden="true"><use href="#ic-rotate-ccw"/></svg>体验「进程强杀后断点续跑」</button>
-        </div>
-      </section>
+        </section>
+      </div>
 
       <section class="run-detail" id="run-detail" hidden>
         <header class="detail-header">
@@ -271,6 +280,7 @@
         </div>
 
         <nav class="view-tabs" role="tablist" aria-label="任务详情">
+          <span class="tab-indicator" id="view-tab-indicator" aria-hidden="true"></span>
           <button type="button" id="vtab-result" role="tab" aria-selected="true" aria-controls="vpane-result"><svg class="icon" aria-hidden="true"><use href="#ic-file-text"/></svg>最终报告</button>
           <button type="button" id="vtab-diffs" role="tab" aria-selected="false" aria-controls="vpane-diffs" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#ic-diff"/></svg>文件改动<span class="badge" id="diff-count-badge" hidden>0</span></button>
           <button type="button" id="vtab-dag" role="tab" aria-selected="false" aria-controls="vpane-dag" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#ic-git-branch"/></svg>完整流程图</button>
@@ -379,6 +389,8 @@
       </section>
     </aside>
   </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <!-- Native Modal: Human Confirmation (HITL) -->
   <dialog id="approval-dialog" closedby="closerequest" aria-labelledby="approval-title">

@@ -90,16 +90,16 @@
     }
   }
 
-  function showToast(msg, icon, duration = 4500) {
+  function showToast(msg, tone, duration = 4500) {
     const el = $("toast");
     const dialogs = document.querySelectorAll("dialog[open]");
-    const host = dialogs[dialogs.length - 1] || $("workspace");
+    const host = dialogs[dialogs.length - 1] || document.body;
     if (el.parentElement !== host) host.append(el);
     el.textContent = msg;
-    if (icon) el.prepend(iconSvg(icon));
-    el.hidden = false;
+    el.dataset.tone = tone || "info";
+    el.classList.add("is-visible");
     clearTimeout(el._timer);
-    el._timer = setTimeout(() => { el.hidden = true; }, duration);
+    el._timer = setTimeout(() => el.classList.remove("is-visible"), duration);
   }
 
   function escapeHtml(value) {
@@ -165,8 +165,12 @@
     const use = button?.querySelector("use");
     if (use) {
       use.setAttribute("href", "#ic-check");
+      button.classList.add("copied");
       clearTimeout(button.copyTimer);
-      button.copyTimer = setTimeout(() => use.setAttribute("href", "#ic-copy"), 1600);
+      button.copyTimer = setTimeout(() => {
+        use.setAttribute("href", "#ic-copy");
+        button.classList.remove("copied");
+      }, 1500);
     }
     showToast("已复制", "check", 1600);
   }
@@ -487,6 +491,18 @@
     }
   }
 
+  function positionIndicator(indicator, active, prefix) {
+    if (!active.offsetWidth) return;
+    indicator.style.setProperty(`--${prefix}-x`, `${active.offsetLeft}px`);
+    indicator.style.setProperty(`--${prefix}-w`, prefix === "tab" ? String(active.offsetWidth) : `${active.offsetWidth}px`);
+    indicator.parentElement.classList.add("is-measured");
+  }
+
+  function syncIndicators() {
+    positionIndicator($("view-tab-indicator"), document.querySelector('.view-tabs [aria-selected="true"]'), "tab");
+    positionIndicator(document.querySelector(".seg-thumb"), document.querySelector(".dispatch-pill.active"), "seg");
+  }
+
   function setDispatchMode(mode) {
     const changed = state.dispatchMode !== mode;
     state.dispatchMode = mode;
@@ -495,6 +511,7 @@
     $("mode-auto-team").setAttribute("aria-checked", String(isTeam));
     $("mode-single").classList.toggle("active", !isTeam);
     $("mode-single").setAttribute("aria-checked", String(!isTeam));
+    syncIndicators();
 
     $("simple-agent-select").hidden = isTeam;
     $("btn-toggle-roster").hidden = !isTeam;
@@ -509,6 +526,7 @@
   function syncRoster() {
     const open = state.rosterOpen && state.dispatchMode === "auto_team" && state.activeCreateTab === "simple";
     $("simple-team-roster-wrap").toggleAttribute("inert", !open);
+    $("team-roster-drawer").classList.toggle("is-open", open);
     $("btn-toggle-roster").setAttribute("aria-expanded", String(open));
     $("roster-count").textContent = `团队 · ${selectedTeamWorkers().length} 人`;
   }
@@ -602,6 +620,7 @@
     const isolate = $("simple-isolate-worktrees");
     isolate.disabled = !state.isGitRepo || state.dispatchMode !== "auto_team";
     isolate.checked = !isolate.disabled && !state.isolationOptOut;
+    syncOptionsCount();
   }
 
   let gitInputTimer;
@@ -683,14 +702,33 @@
     }
   }
 
+  function syncOptionsCount() {
+    const count = [
+      $("simple-need-approval").checked,
+      $("simple-isolate-worktrees").checked,
+      $("simple-verify-cmd").value.trim(),
+      $("simple-budget-tokens").value || $("simple-budget-steps").value,
+    ].filter(Boolean).length;
+    const badge = $("options-count");
+    badge.hidden = !count;
+    badge.textContent = String(count);
+    $("btn-toggle-options").setAttribute("aria-label", count ? `选项，已配置 ${count} 项` : "选项");
+  }
+
   function setOptionsOpen(open) {
-    $("composer-options-drawer").hidden = !open;
+    const drawer = $("composer-options-drawer");
+    drawer.toggleAttribute("inert", !open);
+    drawer.classList.toggle("is-open", open);
     $("btn-toggle-options").setAttribute("aria-expanded", String(open));
   }
 
   function setupWorkspaceAndTeams() {
-    $("btn-toggle-options").addEventListener("click", () => setOptionsOpen($("composer-options-drawer").hidden));
-    $("composer-options-drawer").addEventListener("invalid", () => setOptionsOpen(true), true);
+    const drawer = $("composer-options-drawer");
+    $("btn-toggle-options").addEventListener("click", () => setOptionsOpen(!drawer.classList.contains("is-open")));
+    drawer.addEventListener("invalid", () => setOptionsOpen(true), true);
+    drawer.addEventListener("input", syncOptionsCount);
+    drawer.addEventListener("change", syncOptionsCount);
+    syncOptionsCount();
     $("simple-isolate-worktrees").addEventListener("change", (event) => {
       state.isolationOptOut = !event.target.checked;
     });
@@ -879,7 +917,9 @@
       const active = name === tabName;
       $(`tab-${name}`).classList.toggle("active", active);
       $(`tab-${name}`).setAttribute("aria-selected", String(active));
-      $(`pane-${name}`).hidden = !active;
+      const panel = $(`pane-${name}`);
+      panel.hidden = !active;
+      panel.classList.toggle("tab-enter", active);
     }
   }
 
@@ -953,7 +993,7 @@
         const meta = [relativeTime(date), run.current_node_id].filter(Boolean).join(" / ");
         button.append(top, element("span", meta, "run-item-meta"));
         const actions = element("span", null, "run-actions");
-        actions.append(iconButton("copy", "复制任务 ID", () => copyText(run.id)),
+        actions.append(iconButton("copy", "复制任务 ID", (event) => copyText(run.id, event.currentTarget)),
           iconButton("trash", "删除任务", () => deleteRun(run)));
         item.append(button, actions);
         fragment.append(item);
@@ -1190,7 +1230,8 @@
         const x2 = b.x - 4;
         const y2 = b.y + boxH / 2;
         const mx = (x1 + x2) / 2;
-        return `<path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="var(--text-muted)" stroke-opacity=".65" stroke-width="1.25" marker-end="url(#dag-arrow)"/>`;
+        const active = statusMap[e.to] === "running";
+        return `<path class="dag-edge${active ? " is-active" : ""}" d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="var(--text-muted)" stroke-opacity=".65" stroke-width="1.25" marker-end="url(#dag-arrow)"/>`;
       })
       .join("");
 
@@ -1339,8 +1380,11 @@
       const tab = $(`vtab-${name}`);
       tab.setAttribute("aria-selected", String(name === view));
       tab.tabIndex = name === view ? 0 : -1;
-      $(`vpane-${name}`).hidden = name !== view;
+      const panel = $(`vpane-${name}`);
+      panel.hidden = name !== view;
+      panel.classList.toggle("tab-enter", name === view);
     }
+    syncIndicators();
     const summary = state.selectedSummary;
     if (!summary) return;
     const showFailure = view === "result" && terminal.has(summary.run.status);
@@ -2615,7 +2659,7 @@
       if (parentId) selectRun(parentId);
     });
     $("btn-send-followup").addEventListener("click", sendFollowup);
-    $("btn-copy-run-id").addEventListener("click", () => copyText(state.selectedRunId));
+    $("btn-copy-run-id").addEventListener("click", (event) => copyText(state.selectedRunId, event.currentTarget));
     $("btn-copy-result").addEventListener("click", (event) => copyText(state.resultText, event.currentTarget));
     $("btn-copy-log").addEventListener("click", (event) => {
       event.preventDefault();
@@ -2678,6 +2722,11 @@
     setupDialogs();
     setupWorkspaceAndTeams();
     setupWorkbench();
+    const indicatorObserver = new ResizeObserver(syncIndicators);
+    for (const el of document.querySelectorAll('.view-tabs, .view-tabs [role="tab"], .dispatch-mode-bar, .dispatch-pill')) {
+      indicatorObserver.observe(el);
+    }
+    window.addEventListener("resize", syncIndicators);
     refreshTeamPresets().catch((err) => showToast(`无法读取团队预设：${err.message}`));
     const [health, presetsData, harnessesData, providersData, ollamaData, prefs] = await Promise.all([
       api("/api/health"),
