@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from fastapi import FastAPI, HTTPException
@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .engine import DurableEngine
+from .worktree import apply_worktree_changes, find_git_root, inspect_worktree_diff, remove_worktree
 from .harnesses import (
     add_custom_agent,
     default_custom_agents_path,
@@ -224,7 +225,14 @@ class StartRunRequest(BaseModel):
     context: dict[str, Any] = Field(default_factory=dict)
 
 
+class FollowupRequest(BaseModel):
+    prompt: str
+    mode: Literal["same", "auto_team", "single"] = "same"
+    workspace_root: str | None = None
+
+
 class DecisionRequest(BaseModel):
+    edited_plan: dict[str, Any] | None = None
     comment: str | None = None
     resume: bool = True
 
@@ -321,6 +329,7 @@ def create_app(db_path: str | Path) -> FastAPI:
     db_file = Path(db_path).expanduser().resolve()
     store = SQLiteStore(db_file)
     log_lock = threading.Lock()
+    worktree_lock = threading.Lock()
     logs: dict[str, deque[dict[str, Any]]] = {}
     preset_path = Path(os.environ.get("AGENTRT_TEAM_PRESETS") or "~/.agentrt/team_presets.yaml").expanduser()
 
@@ -420,8 +429,12 @@ def create_app(db_path: str | Path) -> FastAPI:
         try:
             if run_id in engine.active_run_ids(db_file):
                 raise RunLockedError(f"Run '{run_id}' is active")
-            if not store.delete_run(run_id):
-                raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+            with worktree_lock:
+                run = store.get_run(run_id)
+                if run and not run["owner_pid"]:
+                    engine.discard_ready_worktrees(run_id)
+                if not store.delete_run(run_id):
+                    raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
         except RunLockedError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         with log_lock:
@@ -555,6 +568,16 @@ def create_app(db_path: str | Path) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Custom agent '{agent_id}' not found")
         return {"deleted": True, "id": agent_id}
 
+    @app.get("/api/system/git-info")
+    def git_info(path: str) -> dict[str, Any]:
+        root = find_git_root(Path(path).expanduser())
+        branch = None
+        if root:
+            branch = subprocess.run(
+                ["git", "branch", "--show-current"], cwd=root, text=True, capture_output=True, timeout=5,
+            ).stdout.strip() or None
+        return {"is_git_repo": root is not None, "repo_root": str(root) if root else None, "branch": branch}
+
     @app.post("/api/system/pick-folder")
     def pick_folder() -> dict[str, Any]:
         if sys.platform != "darwin":
@@ -641,6 +664,7 @@ def create_app(db_path: str | Path) -> FastAPI:
 
         run_id = req.run_id or f"run_{uuid.uuid4().hex[:10]}"
         ctx = dict(req.context)
+        ctx.pop("_worktrees", None)
         ctx.setdefault("steps", {})
         try:
             store.create_run(run_id, wf.model_dump(mode="json"), initial_context=ctx)
@@ -649,6 +673,80 @@ def create_app(db_path: str | Path) -> FastAPI:
 
         _run_in_background(run_id)
         return {"run_id": run_id, "status": "running"}
+
+    @app.post("/api/runs/{run_id}/followup")
+    def followup(run_id: str, req: FollowupRequest) -> dict[str, Any]:
+        try:
+            new_id = engine.create_followup_run(
+                run_id, req.prompt, mode=req.mode, workspace_root=req.workspace_root,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _run_in_background(new_id)
+        return {"run_id": new_id, "parent_run_id": run_id, "status": "running"}
+
+    def _diff_run(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        return run
+
+    @app.get("/api/runs/{run_id}/diffs")
+    def run_diffs(run_id: str) -> dict[str, Any]:
+        run = _diff_run(run_id)
+        trees = run["context"].get("_worktrees", {})
+        diffs = []
+        for worker_id, info in trees.items():
+            item = {**info, "is_worktree": True, "files": [], "total_additions": 0,
+                    "total_deletions": 0, "truncated": False}
+            if info["status"] == "ready":
+                try:
+                    _, path = engine.worktree_paths(run_id, worker_id, info)
+                    if find_git_root(path) != path:
+                        raise RuntimeError("Worktree unavailable")
+                    item.update(inspect_worktree_diff(path, info["base_commit"], worker_id=worker_id))
+                except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    item["error"] = str(exc)
+            diffs.append(item)
+        if not trees:
+            workspace = run["workflow_snapshot"].get("sandbox", {}).get("workspace_root", ".")
+            root = find_git_root(Path(workspace).expanduser())
+            if root:
+                diffs.append({**inspect_worktree_diff(root), "is_worktree": False, "status": "ready"})
+        return {"run_id": run_id, "diffs": diffs}
+
+    def _finish_worktree(run_id: str, worker_id: str, status: str) -> dict[str, Any]:
+        with worktree_lock:
+            run = _diff_run(run_id)
+            trees = run["context"].get("_worktrees", {})
+            info = trees.get(worker_id)
+            if not info:
+                raise HTTPException(status_code=404, detail="Worker worktree not found")
+            if info["status"] != "ready" or run["owner_pid"] or run_id in engine.active_run_ids(db_file):
+                raise HTTPException(status_code=409, detail="Worktree is busy or already resolved")
+            try:
+                repo, path = engine.worktree_paths(run_id, worker_id, info)
+                if status == "applied":
+                    result = apply_worktree_changes(repo, path, info["base_commit"])
+                else:
+                    if not remove_worktree(repo, path):
+                        raise RuntimeError("Could not discard worktree")
+                    result = {"removed_worktree": True}
+            except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            info["status"] = status
+            store.update_run_context(run_id, {"_worktrees": trees})
+            return {"run_id": run_id, "worker_id": worker_id, "status": status, **result}
+
+    @app.post("/api/runs/{run_id}/diffs/{worker_id}/apply")
+    def apply_diff(run_id: str, worker_id: str) -> dict[str, Any]:
+        return _finish_worktree(run_id, worker_id, "applied")
+
+    @app.post("/api/runs/{run_id}/diffs/{worker_id}/discard")
+    def discard_diff(run_id: str, worker_id: str) -> dict[str, Any]:
+        return _finish_worktree(run_id, worker_id, "discarded")
 
     @app.post("/api/runs/{run_id}/fork")
     def fork_run_api(run_id: str, req: ForkRunRequest) -> dict[str, Any]:
@@ -688,7 +786,9 @@ def create_app(db_path: str | Path) -> FastAPI:
     @app.post("/api/runs/{run_id}/approve")
     def approve_run(run_id: str, req: DecisionRequest) -> dict[str, Any]:
         try:
-            approval = store.decide_pending_approval(run_id, "approved", comment=req.comment)
+            approval = engine.approve_with_edits(run_id, comment=req.comment, edited_plan=req.edited_plan)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         if req.resume:
@@ -698,7 +798,9 @@ def create_app(db_path: str | Path) -> FastAPI:
     @app.post("/api/runs/{run_id}/reject")
     def reject_run(run_id: str, req: DecisionRequest) -> dict[str, Any]:
         try:
-            approval = store.decide_pending_approval(run_id, "rejected", comment=req.comment)
+            with worktree_lock:
+                approval = store.decide_pending_approval(run_id, "rejected", comment=req.comment)
+                engine.discard_ready_worktrees(run_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         if req.resume:

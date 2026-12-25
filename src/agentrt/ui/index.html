@@ -36,6 +36,11 @@
     <symbol id="ic-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v4m0 4h.01"/></symbol>
     <symbol id="ic-panel-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></symbol>
     <symbol id="ic-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="ic-diff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M7 10h6m-3-3v6m-3 4h8"/></symbol>
+    <symbol id="ic-sliders-h" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h6m4 0h8"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="18" r="2"/></symbol>
+    <symbol id="ic-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-7 7 7-7 7 7"/></symbol>
+    <symbol id="ic-git-merge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M6 9v12m0-12a9 9 0 0 0 9 9"/></symbol>
+    <symbol id="ic-corner-down-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 10 5 5-5 5M4 4v7a4 4 0 0 0 4 4h12"/></symbol>
   </svg>
   <div class="app-shell">
     <button type="button" id="rail-backdrop" aria-label="关闭侧栏" hidden></button>
@@ -166,8 +171,38 @@
               <label class="control-chip" title="失败时仅回滚沙盒内有记录的文件和可补偿步骤，外部 CLI 的改动需要自行核对。">
                 <input type="checkbox" id="simple-auto-rollback" checked>沙盒回滚
               </label>
+              <button type="button" class="control-chip" id="btn-toggle-options" aria-controls="composer-options-drawer" aria-expanded="false">
+                <svg class="icon" aria-hidden="true"><use href="#ic-sliders-h"/></svg>高级选项
+              </button>
             </div>
             <button type="submit" id="btn-start-task" class="btn btn-primary" disabled>开始执行 <kbd class="kbd">⌘↵</kbd></button>
+          </div>
+          <div id="composer-options-drawer" hidden>
+            <div class="field">
+              <label class="roster-item"><input type="checkbox" id="simple-isolate-worktrees" disabled>Git Worktree 隔离并行改动</label>
+              <span class="field-hint" id="workspace-git-badge" role="status"></span>
+            </div>
+            <div class="field">
+              <div class="label-with-action">
+                <label for="simple-verify-cmd">自动验收命令</label>
+                <select id="simple-verify-retries" aria-label="验收失败自修次数">
+                  <option value="0">0 次自修</option>
+                  <option value="1">1 次自修</option>
+                  <option value="2">2 次自修</option>
+                </select>
+              </div>
+              <input id="simple-verify-cmd" type="text" spellcheck="false" placeholder="例如：pytest -q 或 npm test">
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="simple-budget-tokens">Token 上限</label>
+                <input id="simple-budget-tokens" type="number" min="1" step="1" placeholder="不限">
+              </div>
+              <div class="field">
+                <label for="simple-budget-steps">最大步数</label>
+                <input id="simple-budget-steps" type="number" min="1" step="1" placeholder="不限">
+              </div>
+            </div>
           </div>
           <div id="simple-team-roster-wrap" inert>
             <div class="drawer-clip">
@@ -209,6 +244,7 @@
           <div class="detail-title-group">
             <h2 id="detail-workflow-name"></h2>
             <div class="detail-eyebrow">
+              <button type="button" class="btn-ghost" id="parent-run-link" hidden><svg class="icon" aria-hidden="true"><use href="#ic-corner-down-right"/></svg><span></span></button>
               <span class="badge" id="detail-status"><span class="status-dot" aria-hidden="true"></span>运行中</span>
               <span class="badge sse-badge" id="sse-badge" hidden>实时同步中</span>
               <button type="button" class="btn-ghost" id="btn-copy-run-id"><svg class="icon" aria-hidden="true"><use href="#ic-copy"/></svg>复制 ID</button>
@@ -236,6 +272,7 @@
 
         <nav class="view-tabs" role="tablist" aria-label="任务详情">
           <button type="button" id="vtab-result" role="tab" aria-selected="true" aria-controls="vpane-result"><svg class="icon" aria-hidden="true"><use href="#ic-file-text"/></svg>最终报告</button>
+          <button type="button" id="vtab-diffs" role="tab" aria-selected="false" aria-controls="vpane-diffs" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#ic-diff"/></svg>文件改动<span class="badge" id="diff-count-badge" hidden>0</span></button>
           <button type="button" id="vtab-dag" role="tab" aria-selected="false" aria-controls="vpane-dag" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#ic-git-branch"/></svg>完整流程图</button>
           <button type="button" id="vtab-timeline" role="tab" aria-selected="false" aria-controls="vpane-timeline" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#ic-list"/></svg>执行记录</button>
         </nav>
@@ -251,6 +288,23 @@
             <summary>原始结果 (JSON)</summary>
             <pre class="code-block" id="result-json"></pre>
           </details>
+          <div id="followup-bar" hidden>
+            <textarea id="followup-input" rows="2" aria-label="追问内容" placeholder="继续追问，或让团队接着修改结果…"></textarea>
+            <select class="control-chip" id="followup-mode" aria-label="续接模式">
+              <option value="inherit">沿用当前模式</option>
+              <option value="auto_team">多 Agent 协作</option>
+              <option value="single">单 Agent</option>
+            </select>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-send-followup" title="继续执行 (⌘Enter)"><svg class="icon" aria-hidden="true"><use href="#ic-send"/></svg>继续执行</button>
+          </div>
+        </section>
+
+        <section class="panel" id="vpane-diffs" role="tabpanel" aria-labelledby="vtab-diffs" tabindex="0" hidden>
+          <div class="panel-header">
+            <h3>文件改动</h3>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-diffs"><svg class="icon" aria-hidden="true"><use href="#ic-refresh"/></svg>刷新改动</button>
+          </div>
+          <div id="diffs-container"></div>
         </section>
 
         <div id="vpane-dag" role="tabpanel" aria-labelledby="vtab-dag" tabindex="0" hidden>
@@ -336,13 +390,21 @@
       <p class="approval-meta">暂停在步骤：<code id="approval-node"></code></p>
       <div id="approval-meta-tags"></div>
       <div class="approval-summary" id="approval-summary"></div>
+      <div id="approval-plan-editor" hidden>
+        <div class="field">
+          <label for="plan-edit-strategy">规划策略</label>
+          <input type="text" id="plan-edit-strategy">
+        </div>
+        <div id="plan-edit-list"></div>
+        <button type="button" class="btn-ghost btn-ghost-bordered" id="btn-add-plan-subtask">+ 新增子任务</button>
+      </div>
       <div class="field">
         <label for="approval-comment">备注（可不填）</label>
         <input id="approval-comment" type="text" placeholder="例如：确认没问题，放行">
       </div>
       <footer class="dialog-actions">
-        <button type="submit" value="cancel" class="btn btn-secondary" autofocus>先不决定</button>
-        <button type="submit" value="reject" class="btn btn-danger">拒绝此步骤</button>
+        <button type="submit" value="cancel" class="btn btn-secondary" autofocus formnovalidate>先不决定</button>
+        <button type="submit" value="reject" class="btn btn-danger" formnovalidate>拒绝此步骤</button>
         <button type="submit" value="approve" class="btn btn-primary">同意并继续执行</button>
       </footer>
     </form>

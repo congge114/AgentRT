@@ -373,6 +373,7 @@ class SQLiteStore:
                 ) if nid in nodes
             }
             context.update(context_overrides or {})
+            context.pop("_worktrees", None)
             context["_forked_from"] = {"run_id": source_run_id, "from_node_id": from_node_id}
             conn.execute("UPDATE runs SET context_json = ? WHERE id = ?", (_dumps(context), new_run_id))
             return self._decode_run(conn.execute(_SELECT_RUN_BY_ID_SQL, (new_run_id,)).fetchone())
@@ -386,6 +387,38 @@ class SQLiteStore:
             return self._decode_run(row)
         finally:
             conn.close()
+
+    def get_run_usage(self, run_id: str) -> dict[str, int]:
+        with self._tx() as conn:
+            return dict(conn.execute(
+                """SELECT COALESCE(SUM(total_tokens), 0) AS total_tokens, COUNT(*) AS executed_steps
+                   FROM step_attempts WHERE run_id = ? AND kind = 'execute'""", (run_id,),
+            ).fetchone())
+
+    def update_latest_succeeded_attempt_output(
+        self, run_id: str, node_id: str, new_output: Any,
+    ) -> bool:
+        with self._tx(immediate=True) as conn:
+            changed = conn.execute(
+                """UPDATE step_attempts SET output_json = ? WHERE id = (
+                       SELECT id FROM step_attempts WHERE run_id = ? AND node_id = ?
+                         AND kind = 'execute' AND status = 'succeeded' ORDER BY id DESC LIMIT 1
+                   )""", (_dumps(redact_secrets(new_output)), run_id, node_id),
+            ).rowcount
+            if changed:
+                _bump_run_rev(conn, run_id, _utc_now())
+            return bool(changed)
+
+    def update_run_context(self, run_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT context_json FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Run '{run_id}' not found")
+            context = _loads(row[0], {})
+            context.update(patch)
+            conn.execute("UPDATE runs SET context_json = ? WHERE id = ?", (_dumps(context), run_id))
+            _bump_run_rev(conn, run_id, _utc_now())
+            return context
 
     def get_run_summary(self, run_id: str) -> dict[str, Any] | None:
         run = self.get_run(run_id)

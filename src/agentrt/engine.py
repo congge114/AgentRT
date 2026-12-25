@@ -6,6 +6,8 @@ import copy
 import hashlib
 import json
 import re
+import shlex
+import subprocess
 import threading
 import time
 import uuid
@@ -26,8 +28,37 @@ from .schema import (
     validate_output_schema,
 )
 from .store import AttemptStart, RunLockedError, SQLiteStore, StepCompletion
+from .worktree import ensure_worker_worktree, find_git_root, remove_worktree, worker_path
 
 MAX_CRASH_RECOVERIES_PER_NODE = 5
+_VERIFY_RUNNERS = ["pytest", "python3", "python", "npm", "pnpm", "yarn", "node", "go", "cargo", "make"]
+
+
+class BudgetExceededError(RuntimeError):
+    pass
+
+
+class _VerificationError(RuntimeError):
+    pass
+
+
+def _parse_verify_cmd(cmd: list[str] | str) -> list[str]:
+    args = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+    if not args or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", args[0]) or ".." in args[0]:
+        raise ValueError("Expected a non-empty verification command with a plain executable name")
+    return args
+
+
+def _repair_prompt(prompt: str, error: str) -> str:
+    return f"{prompt}\n\nPrevious verification command failed:\n{error[-4000:]}\nFix the issue and re-verify."
+
+
+def _render_prompt(node: NodeSpec, env: dict[str, Any]) -> str:
+    # A previous answer may itself contain template syntax. Keep the handoff literal.
+    if env["context"].get("_parent_run_id") and (node.prompt or "").startswith("[Previous Goal]"):
+        return str(node.prompt)
+    return str(render_value(node.prompt, env))
+
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
@@ -128,6 +159,8 @@ class DurableEngine:
     """Executes workflows step-by-step with atomic SQLite checkpoints."""
 
     _active_lock = threading.Lock()
+    _budget_lock = threading.Lock()
+    _approval_lock = threading.Lock()
     _active_runs: dict[tuple[Path, str], threading.Event] = {}
 
     @classmethod
@@ -181,6 +214,216 @@ class DurableEngine:
             node_overrides=node_overrides, context_overrides=context_overrides,
         )
         return self.resume(run["id"]) if auto_resume else self._build_result(run["id"])
+
+    def _check_budget(self, run_id: str, workflow: WorkflowSpec) -> None:
+        budget = workflow.budget
+        if budget is None:
+            return
+        usage = self.store.get_run_usage(run_id)
+        for field, used in (("max_total_tokens", usage["total_tokens"]), ("max_steps", usage["executed_steps"])):
+            limit = getattr(budget, field)
+            if limit is not None and used >= limit:
+                raise BudgetExceededError(f"BudgetExceededError: {field}={limit} reached (used {used})")
+
+    def _start_execute(self, workflow: WorkflowSpec, attempt: AttemptStart) -> int:
+        if workflow.budget is None:
+            return self.store.start_attempt(attempt)
+        # Reserve the step before a parallel sibling can check the same allowance.
+        with self._budget_lock:
+            self._check_budget(attempt.run_id, workflow)
+            return self.store.start_attempt(attempt)
+
+    def approve_with_edits(
+        self, run_id: str, *, comment: str | None = None, edited_plan: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._approval_lock:
+            if edited_plan is not None:
+                pending = self.store.get_pending_approval(run_id)
+                if not pending:
+                    raise KeyError(f"No pending approval found for run '{run_id}'")
+                plan_id = pending["node_id"]
+                if not plan_id.endswith("::plan"):
+                    raise ValueError("Only a pending team plan can be edited")
+                run = self.store.get_run(run_id)
+                workflow = WorkflowSpec.model_validate(run["workflow_snapshot"])
+                node = workflow.nodes[plan_id.removesuffix("::plan")]
+                tasks = edited_plan.get("subtasks")
+                strategy = edited_plan.get("strategy", "")
+                if not isinstance(strategy, str) or not isinstance(tasks, list) or not 1 <= len(tasks) <= node.max_subtasks:
+                    raise ValueError(f"Expected a strategy string and 1 to {node.max_subtasks} subtasks")
+                roster = _team_roster(node, workflow)
+                for member in roster:
+                    if member.get("harness") in ("llm_local", "llm_cloud"):
+                        member.setdefault("tier", member["harness"].removeprefix("llm_"))
+                normalized = []
+                ids = set()
+                for index, task in enumerate(tasks, 1):
+                    if not isinstance(task, dict):
+                        raise ValueError(f"Invalid subtask {index}")
+                    for key in ("id", "title", "prompt", "harness", "tier", "agent", "model"):
+                        if task.get(key) is not None and not isinstance(task[key], str):
+                            raise ValueError(f"Invalid subtask {key}")
+                    sub_id = (task.get("id") or f"sub_{index}").strip()
+                    prompt = (task.get("prompt") or "").strip()
+                    if not prompt or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", sub_id) or sub_id in ids:
+                        raise ValueError("Each subtask needs a unique safe id and a non-empty prompt")
+                    ids.add(sub_id)
+                    member = next((m for m in roster if all(
+                        not task.get(k) or task[k] == m.get(k) for k in ("harness", "tier", "agent", "model")
+                    )), None)
+                    if member is None:
+                        raise ValueError(f"Unknown worker assignment for {sub_id}")
+                    normalized.append({
+                        "id": sub_id, "title": (task.get("title") or "").strip() or f"Subtask {index}",
+                        "prompt": prompt, **{k: member.get(k) for k in ("harness", "tier", "agent", "model")},
+                    })
+                plan = {"strategy": strategy.strip(), "subtasks": normalized}
+                if not self.store.update_latest_succeeded_attempt_output(run_id, plan_id, plan):
+                    raise ValueError("Missing completed team plan")
+            return self.store.decide_pending_approval(run_id, "approved", comment=comment)
+
+    def create_followup_run(
+        self, source_run_id: str, prompt: str, *, mode: str = "same", workspace_root: str | None = None,
+    ) -> str:
+        summary = self.store.get_run_summary(source_run_id)
+        if not summary:
+            raise KeyError(f"Run '{source_run_id}' not found")
+        if mode not in ("same", "auto_team", "single") or not prompt.strip():
+            raise ValueError("Invalid follow-up mode or empty prompt")
+        source = summary["run"]
+        workflow = WorkflowSpec.model_validate(source["workflow_snapshot"])
+        steps = source["context"].get("steps", {})
+        last = next((a["node_id"] for a in reversed(summary["attempts"])
+                     if a["kind"] == "execute" and a["status"] == "succeeded" and a["node_id"] in steps), None)
+        result = steps.get(last, source.get("error") or source["status"])
+        if isinstance(result, dict):
+            for key in ("final_summary", "summary", "answer", "stdout", "text", "content"):
+                if result.get(key):
+                    result = result[key]
+                    break
+        if not isinstance(result, str):
+            result = json.dumps(result, ensure_ascii=False)
+        node = workflow.nodes[workflow.entry]
+        if not node.prompt:
+            node = next((n for n in workflow.nodes.values() if n.prompt), node)
+        goal = (_render_prompt(node, self._eval_env(source["context"])) if node.prompt else workflow.name)
+        goal = goal.rsplit("[Follow-Up Request]", 1)[-1].strip()
+        handoff = (f"[Previous Goal]\n{goal}\n\n[Previous Result Summary]\n{result[:6000]}"
+                   f"\n\n[Follow-Up Request]\n{prompt.strip()}")
+        config = node.model_dump()
+        config.update(prompt=handoff, edges=[], branches=[], set_context={})
+        if mode == "auto_team" and node.type != "auto_team":
+            config.update(type="auto_team", planner_harness=node.harness, planner_model=node.model)
+            if node.harness and not node.team_workers:
+                config["team_workers"] = [{"harness": node.harness, "model": node.model, "agent": node.agent}]
+        elif mode == "single" and node.type == "auto_team":
+            harness = node.planner_harness or node.harness
+            config.update(type="llm", model=node.planner_model or node.model)
+            if harness in ("llm_local", "llm_cloud"):
+                config.update(tier=harness.removeprefix("llm_"))
+            elif harness:
+                config.update(type="harness", harness=harness)
+        elif not node.prompt:
+            config.update(type="llm")
+        if workspace_root is not None:
+            workflow.sandbox.workspace_root = workspace_root
+        workflow.nodes = {workflow.entry: NodeSpec.model_validate(config)}
+        new_id = f"run_{uuid.uuid4().hex[:12]}"
+        self.store.create_run(new_id, workflow.model_dump(mode="json"),
+                              initial_context={"steps": {}, "_parent_run_id": source_run_id})
+        return new_id
+
+    def _worktree_dir(self, run_id: str) -> Path:
+        base = self.snapshot_dir.resolve()
+        directory = base / run_id / "worktrees"
+        if not run_id or Path(run_id).name != run_id or run_id in (".", "..") or directory.resolve() != directory:
+            raise ValueError("Unsafe worktree directory")
+        return directory
+
+    def worktree_paths(self, run_id: str, worker_id: str, info: dict[str, Any]) -> tuple[Path, Path]:
+        path = worker_path(self._worktree_dir(run_id), worker_id)
+        if str(path) != info["worktree_path"] or info["worker_id"] != worker_id:
+            raise ValueError("Worktree does not belong to this run")
+        return Path(info["repo_root"]), path
+
+    def discard_ready_worktrees(self, run_id: str) -> list[str]:
+        run = self.store.get_run(run_id)
+        trees = run["context"].get("_worktrees", {}) if run else {}
+        errors = []
+        for worker_id, info in trees.items():
+            if info.get("status") != "ready":
+                continue
+            try:
+                if not remove_worktree(*self.worktree_paths(run_id, worker_id, info)):
+                    raise RuntimeError("Could not remove worktree")
+                info["status"] = "discarded"
+                self.store.update_run_context(run_id, {"_worktrees": trees})
+            except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                errors.append(f"{worker_id}: {exc}")
+        return errors
+
+    def _worker_sandboxes(
+        self, run_id: str, node: NodeSpec, workflow: WorkflowSpec, sandbox: ToolSandbox,
+        context: dict[str, Any], workers: list[str],
+    ) -> dict[str, ToolSandbox]:
+        root = find_git_root(sandbox.workspace_root) if node.isolate_worktrees and workers else None
+        if not root:
+            return dict.fromkeys(workers, sandbox)
+        trees = context.setdefault("_worktrees", {})
+        sandboxes = {}
+        for sub_id in workers:
+            wt = ensure_worker_worktree(root, self._worktree_dir(run_id), sub_id)
+            previous = trees.get(sub_id, {})
+            base = previous["base_commit"] if previous.get("status") == "ready" else wt.base_commit
+            trees[sub_id] = {"worker_id": sub_id, "repo_root": str(root), "worktree_path": str(wt.worktree_path),
+                             "base_commit": base, "status": "ready"}
+            self.store.update_run_context(run_id, {"_worktrees": trees})
+            spec = workflow.sandbox.model_copy(update={"workspace_root": str(wt.worktree_path)})
+            sandboxes[sub_id] = ToolSandbox(spec, self.snapshot_dir / run_id)
+        return sandboxes
+
+    def _verify(
+        self, run_id: str, node_id: str, node: NodeSpec, workflow: WorkflowSpec,
+        sandbox: ToolSandbox, cycle: int,
+    ) -> None:
+        if node.verify_command is None:
+            return
+        cmd = _parse_verify_cmd(node.verify_command)
+        allowed = [*workflow.sandbox.allowed_commands, *_VERIFY_RUNNERS]
+        if cmd[0] not in allowed:
+            raise ValueError(f"Verification command is not allowed: {cmd[0]}")
+        spec = workflow.sandbox.model_copy(update={
+            "workspace_root": str(sandbox.workspace_root), "allowed_commands": allowed,
+        })
+        verifier = ToolSandbox(spec, self.snapshot_dir / run_id)
+
+        def log(message: str) -> None:
+            if self.on_log:
+                self.on_log(run_id, node_id, f"[verify {cycle}/{node.verify_max_retries + 1}] {message}\n")
+
+        tail = ""
+
+        def capture(chunk: str) -> None:
+            nonlocal tail
+            tail = (tail + chunk)[-4000:]
+
+        log(f"Running {cmd[0]}")
+        try:
+            result = verifier.execute(
+                "exec", {"cmd": cmd}, timeout_sec=node.timeout_sec, capture_rollback=False,
+                cancel_event=self._active_runs[self._db, run_id], on_output=capture,
+            ).output
+            if isinstance(result, dict) and result.get("returncode", 0) != 0:
+                raise RuntimeError(f"{result.get('stdout', '')}\n{result.get('stderr', '')}".strip()
+                                   or f"Exit code {result['returncode']}")
+        except RunCancelledError:
+            raise
+        except Exception as exc:
+            tail = redact_secrets(f"{exc}\n{tail}".strip()[-4000:])
+            action = "requesting repair" if cycle <= node.verify_max_retries else "retries exhausted"
+            log(f"Failed ({action}): {tail}")
+            raise _VerificationError(f"Verification failed: {tail}") from exc
+        log("Passed")
 
     def _sandbox_hooks(self, run_id: str, node_id: str, attempt_id: int) -> dict[str, Any]:
         return {
@@ -349,9 +592,11 @@ class DurableEngine:
                 "agent": self._execute_agent_node,
                 "auto_team": self._execute_auto_team_node,
             }.get(node.type, self._execute_node_with_retries)
-            ok, err_msg = execute(
-                run_id, node_id, node, workflow, sandbox, context
-            )
+            try:
+                self._check_budget(run_id, workflow)
+                ok, err_msg = execute(run_id, node_id, node, workflow, sandbox, context)
+            except BudgetExceededError as exc:
+                ok, err_msg = False, str(exc)
             _check_cancelled(self._active_runs[self._db, run_id])
             if not ok:
                 self._handle_failure(run_id, workflow, sandbox, err_msg or f"Node '{node_id}' failed")
@@ -404,11 +649,11 @@ class DurableEngine:
     def _run_team_attempt(
         self, run_id: str, phase_id: str, spec: dict[str, Any], prompt: str,
         node: NodeSpec, workflow: WorkflowSpec, sandbox: ToolSandbox,
-        normalize: Callable[[Any], Any] | None = None,
+        normalize: Callable[[Any], Any] | None = None, *, verify_cycle: int = 0,
     ) -> Any:
         _check_cancelled(self._active_runs[self._db, run_id])
         attempts = self.store.list_attempts(run_id, phase_id, "execute")
-        attempt_id = self.store.start_attempt(AttemptStart(
+        attempt_id = self._start_execute(workflow, AttemptStart(
             run_id, phase_id, "execute", len(attempts) + 1, {**spec, "prompt": prompt},
         ))
         started = time.monotonic()
@@ -420,6 +665,8 @@ class DurableEngine:
             _check_cancelled(self._active_runs[self._db, run_id])
             if normalize:
                 output = normalize(output)
+            if verify_cycle:
+                self._verify(run_id, phase_id, node, workflow, sandbox, verify_cycle)
         except RunCancelledError:
             raise
         except Exception as exc:
@@ -456,7 +703,7 @@ class DurableEngine:
 
     def _run_team_workers(
         self, run_id: str, node_id: str, node: NodeSpec, workflow: WorkflowSpec,
-        sandbox: ToolSandbox, tasks: list[dict[str, Any]], saved: dict[str, Any],
+        sandbox: ToolSandbox, tasks: list[dict[str, Any]], saved: dict[str, Any], context: dict[str, Any],
     ) -> dict[str, Any]:
         pending = []
         outputs = {}
@@ -468,13 +715,27 @@ class DurableEngine:
                 self.store.mark_running_attempts_interrupted(run_id, phase_id, "execute")
                 pending.append((phase_id, task))
 
+        def run_worker(phase_id: str, task: dict[str, Any]) -> Any:
+            prompt = task["prompt"]
+            for cycle in range(1, node.verify_max_retries + 2):
+                try:
+                    return self._run_team_attempt(
+                        run_id, phase_id, task, prompt, node, workflow, sandboxes[task["id"]],
+                        verify_cycle=cycle,
+                    )
+                except _VerificationError as exc:
+                    if cycle > node.verify_max_retries:
+                        raise
+                    prompt = _repair_prompt(task["prompt"], str(exc))
+
         if pending:
+            self._check_budget(run_id, workflow)
+            sandboxes = self._worker_sandboxes(
+                run_id, node, workflow, sandbox, context, [task["id"] for _, task in pending],
+            )
             with ThreadPoolExecutor(max_workers=min(node.max_concurrency, len(pending))) as pool:
                 futures = {
-                    task["id"]: pool.submit(
-                        self._run_team_attempt, run_id, phase_id, task, task["prompt"],
-                        node, workflow, sandbox,
-                    )
+                    task["id"]: pool.submit(run_worker, phase_id, task)
                     for phase_id, task in pending
                 }
                 for sub_id, future in futures.items():
@@ -499,7 +760,7 @@ class DurableEngine:
         plan_id, synth_id = f"{node_id}::plan", f"{node_id}::synthesize"
         try:
             env = self._eval_env(context)
-            goal = str(render_value(node.prompt, env))
+            goal = _render_prompt(node, env)
             if node.system:
                 node = node.model_copy(update={"system": str(render_value(node.system, env))})
             if plan_id in saved:
@@ -525,7 +786,7 @@ class DurableEngine:
                     return gate
 
             outputs = self._run_team_workers(
-                run_id, node_id, node, workflow, sandbox, plan["subtasks"], saved,
+                run_id, node_id, node, workflow, sandbox, plan["subtasks"], saved, context,
             )
             _check_cancelled(self._active_runs[self._db, run_id])
             if synth_id in saved:
@@ -548,7 +809,7 @@ class DurableEngine:
             "worker_outputs": outputs, "final_summary": summary,
         }
         parents = self.store.list_attempts(run_id, node_id, "execute")
-        parent_id = self.store.start_attempt(AttemptStart(
+        parent_id = self._start_execute(workflow, AttemptStart(
             run_id, node_id, "execute", len(parents) + 1, {"goal": goal},
         ))
         try:
@@ -598,11 +859,12 @@ class DurableEngine:
                 return True, None
 
             attempt_id = None
+            self._check_budget(run_id, workflow)
             proposal = AttemptStart(run_id, turn_node_id, "execute", len(attempts) + 1)
             started = time.monotonic()
             try:
                 prompt = (
-                    f"{render_value(node.prompt, env)}\n"
+                    f"{_render_prompt(node, env)}\n"
                     'Return one JSON object: {"action":"tool","tool":"<name>","args":{}} '
                     'or {"action":"final","answer":<value>}.\n'
                     f"Allowed tools: {json.dumps(node.allowed_tools)}\n"
@@ -683,7 +945,7 @@ class DurableEngine:
         context["steps"][node_id] = answer
         next_node = self._select_next_node(node, context, answer)
         parents = self.store.list_attempts(run_id, node_id, "execute")
-        parent_id = self.store.start_attempt(AttemptStart(
+        parent_id = self._start_execute(workflow, AttemptStart(
             run_id, node_id, "execute", len(parents) + 1, {"turns": turn},
         ))
         self.store.complete_attempt_and_advance(StepCompletion(
@@ -726,11 +988,15 @@ class DurableEngine:
 
         def run_branch(b: str) -> tuple[bool, str | None]:
             return self._execute_node_with_retries(
-                run_id, b, workflow.nodes[b], workflow, sandbox, copy.deepcopy(snapshot),
+                run_id, b, workflow.nodes[b], workflow, sandboxes[b], copy.deepcopy(snapshot),
                 branch=True,
             )
 
         if pending:
+            try:
+                sandboxes = self._worker_sandboxes(run_id, node, workflow, sandbox, snapshot, pending)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                return False, str(exc)
             with ThreadPoolExecutor(max_workers=min(node.max_concurrency, len(pending))) as pool:
                 results = list(pool.map(run_branch, pending))
             for b, (ok, error) in zip(pending, results):
@@ -741,7 +1007,8 @@ class DurableEngine:
         _check_cancelled(self._active_runs[self._db, run_id])
         parallel_output = {b: outputs[b] for b in node.branches}
         attempts = self.store.list_attempts(run_id, node_id=node_id, kind="execute")
-        attempt_id = self.store.start_attempt(
+        attempt_id = self._start_execute(
+            workflow,
             AttemptStart(run_id, node_id, "execute", len(attempts) + 1, {"branches": node.branches})
         )
         started = time.monotonic()
@@ -776,10 +1043,11 @@ class DurableEngine:
         workflow: WorkflowSpec,
         context: dict[str, Any],
         failed_tier: str | None,
+        feedback: str | None = None,
     ) -> _PreparedAttempt:
         env = self._eval_env(context)
         if node.type == "llm":
-            prompt = str(render_value(node.prompt, env))
+            prompt = _render_prompt(node, env)
             system = str(render_value(node.system, env)) if node.system else None
             route = select_route(node, prompt, workflow, failed_tier=failed_tier)
             return _PreparedAttempt(
@@ -790,7 +1058,9 @@ class DurableEngine:
             )
         if node.type == "harness":
             assert node.harness is not None
-            prompt = str(render_value(node.prompt, env))
+            prompt = _render_prompt(node, env)
+            if feedback:
+                prompt = _repair_prompt(prompt, feedback)
             info, agent = resolve_harness_agent(
                 node.harness, node.agent, project_dir=Path(workflow.sandbox.workspace_root).resolve()
             )
@@ -874,14 +1144,19 @@ class DurableEngine:
             failed = [a for a in attempts if a["status"] == "failed"]
             interrupted = [a for a in attempts if a["status"] == "interrupted"]
 
-            if len(failed) >= node.retry.max_attempts:
+            verification_errors = [a for a in failed if (a["error"] or "").startswith("_VerificationError:")]
+            if len(verification_errors) > node.verify_max_retries:
+                return False, verification_errors[-1]["error"]
+            failures = len(failed) - len(verification_errors)
+            if failures >= node.retry.max_attempts:
                 return False, (failed[-1]["error"] if failed else "Max attempts exceeded")
             if len(interrupted) > MAX_CRASH_RECOVERIES_PER_NODE:
                 return False, f"Node '{node_id}' exceeded max crash recovery limit"
 
             failed_tier = failed[-1]["model_tier"] if failed else None
             try:
-                prepared = self._prepare_attempt(node, workflow, context, failed_tier)
+                feedback = verification_errors[-1]["error"] if verification_errors else None
+                prepared = self._prepare_attempt(node, workflow, context, failed_tier, feedback)
             except RunCancelledError:
                 raise
             except Exception as exc:
@@ -894,7 +1169,8 @@ class DurableEngine:
                 preparation_error = None
 
             # Persist 'running' BEFORE executing side effects
-            attempt_id = self.store.start_attempt(
+            attempt_id = self._start_execute(
+                workflow,
                 AttemptStart(
                     run_id=run_id,
                     node_id=node_id,
@@ -913,6 +1189,8 @@ class DurableEngine:
                 output_data, rollback_meta, model_name, usage = self._invoke_node(
                     node, prepared, sandbox, **self._sandbox_hooks(run_id, node_id, attempt_id),
                 )
+                if node.type == "harness":
+                    self._verify(run_id, node_id, node, workflow, sandbox, len(verification_errors) + 1)
                 _check_cancelled(self._active_runs[self._db, run_id])
             except RunCancelledError:
                 raise
@@ -927,7 +1205,11 @@ class DurableEngine:
                     model_tier=prepared.model_tier,
                     model_name=prepared.model_name,
                 )
-                if len(failed) + 1 >= node.retry.max_attempts:
+                if isinstance(exc, _VerificationError):
+                    if len(verification_errors) >= node.verify_max_retries:
+                        return False, err_msg
+                    continue
+                if failures + 1 >= node.retry.max_attempts:
                     return False, err_msg
                 if node.retry.backoff_sec > 0:
                     self._active_runs[self._db, run_id].wait(node.retry.backoff_sec)
@@ -971,6 +1253,8 @@ class DurableEngine:
         self, run_id: str, workflow: WorkflowSpec, sandbox: ToolSandbox, error_msg: str
     ) -> None:
         if not workflow.rollback_on_failure:
+            if any(a["status"] == "rejected" for a in self.store.list_approvals(run_id)):
+                self.discard_ready_worktrees(run_id)
             self.store.release_run(run_id, status="failed", error=error_msg)
             return
 
@@ -1065,10 +1349,14 @@ class DurableEngine:
         rollback_errors: list[str] = []
         for step in reversed(self._ordered_succeeded_steps(run_id)):
             _check_cancelled(self._active_runs[self._db, run_id])
+            # Removing the isolated checkout compensates its changes without touching the main tree.
+            if step["node_id"] in context.get("_worktrees", {}):
+                continue
             err = self._compensate_step(run_id, step, workflow, context, sandbox)
             if err is not None:
                 rollback_errors.append(err)
 
+        rollback_errors.extend(self.discard_ready_worktrees(run_id))
         if rollback_errors:
             self.store.release_run(
                 run_id,

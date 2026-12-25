@@ -51,6 +51,11 @@
     manualView: false,
     pipeline: [],
     rosterOpen: false,
+    gitPath: null,
+    gitCheck: null,
+    isGitRepo: false,
+    isolationOptOut: false,
+    diffSeq: 0,
     resultText: "",
     snapshotTime: 0,
   };
@@ -493,6 +498,7 @@
 
     $("simple-agent-select").hidden = isTeam;
     $("btn-toggle-roster").hidden = !isTeam;
+    syncIsolation();
     $("simple-model-select").setAttribute("aria-label", isTeam ? "主控模型" : "执行模型");
     $("simple-approval-label").textContent = isTeam ? "拆完先确认" : "执行前确认";
     if (changed) populateSimpleModels();
@@ -592,8 +598,37 @@
     return picked;
   }
 
+  function syncIsolation() {
+    const isolate = $("simple-isolate-worktrees");
+    isolate.disabled = !state.isGitRepo || state.dispatchMode !== "auto_team";
+    isolate.checked = !isolate.disabled && !state.isolationOptOut;
+  }
+
+  let gitInputTimer;
+  function checkWorkspaceGit(path) {
+    clearTimeout(gitInputTimer);
+    const badge = $("workspace-git-badge");
+    state.gitPath = path;
+    state.isGitRepo = false;
+    syncIsolation();
+    badge.textContent = "正在检测 Git…";
+    const check = api(`/api/system/git-info?path=${encodeURIComponent(path)}`)
+      .then((info) => {
+        if (state.gitCheck !== check) return;
+        state.isGitRepo = info.is_git_repo === true;
+        badge.textContent = state.isGitRepo ? `Git · ${info.branch || "HEAD"}` : "普通目录";
+        syncIsolation();
+      })
+      .catch(() => {
+        if (state.gitCheck === check) badge.textContent = "Git 检测失败";
+      });
+    state.gitCheck = check;
+    return check;
+  }
+
   function displayWorkspace(path) {
     $("simple-workspace").value = path;
+    if (state.gitPath !== path) checkWorkspaceGit(path);
     $("workspace-name").textContent = path.split(/[\\/]/).filter(Boolean).pop() || path;
     $("btn-pick-workspace").title = path;
   }
@@ -648,13 +683,32 @@
     }
   }
 
+  function setOptionsOpen(open) {
+    $("composer-options-drawer").hidden = !open;
+    $("btn-toggle-options").setAttribute("aria-expanded", String(open));
+  }
+
   function setupWorkspaceAndTeams() {
+    $("btn-toggle-options").addEventListener("click", () => setOptionsOpen($("composer-options-drawer").hidden));
+    $("composer-options-drawer").addEventListener("invalid", () => setOptionsOpen(true), true);
+    $("simple-isolate-worktrees").addEventListener("change", (event) => {
+      state.isolationOptOut = !event.target.checked;
+    });
     $("btn-toggle-roster").addEventListener("click", () => {
       state.rosterOpen = !state.rosterOpen;
       syncRoster();
     });
     $("simple-team-roster").addEventListener("change", syncRoster);
     const pathField = $("simple-workspace");
+    pathField.addEventListener("input", () => {
+      clearTimeout(gitInputTimer);
+      gitInputTimer = setTimeout(() => checkWorkspaceGit(pathField.value.trim() || state.workspaceRoot), 300);
+    });
+    pathField.addEventListener("change", () => {
+      clearTimeout(gitInputTimer);
+      const path = pathField.value.trim() || state.workspaceRoot;
+      if (state.gitPath !== path) checkWorkspaceGit(path);
+    });
     function editPath(open) {
       $("workspace-editor").hidden = !open;
       $("btn-edit-workspace").setAttribute("aria-expanded", String(open));
@@ -680,6 +734,7 @@
         const path = data.path || data.folder;
         if (data.cancelled || !path) return;
         pathField.value = path;
+        checkWorkspaceGit(path);
         editPath(false);
       } catch (err) {
         editPath(true);
@@ -738,15 +793,29 @@
       "sandbox:",
       `  workspace_root: ${yamlQuote(ws)}`,
       "  default_timeout_sec: 180",
-      "nodes:",
-      "  main_task:",
     ];
+    const tokens = $("simple-budget-tokens").value;
+    const steps = $("simple-budget-steps").value;
+    if (tokens || steps) {
+      lines.push("budget:");
+      if (tokens) lines.push(`  max_total_tokens: ${Number(tokens)}`);
+      if (steps) lines.push(`  max_steps: ${Number(steps)}`);
+    }
+    lines.push("nodes:", "  main_task:");
+    const verify = $("simple-verify-cmd").value.trim();
+    if (verify) {
+      lines.push(`    verify_command: ${yamlQuote(verify)}`);
+      lines.push(`    verify_max_retries: ${Number($("simple-verify-retries").value)}`);
+    }
 
     if (state.dispatchMode === "auto_team") {
       const workers = selectedTeamWorkers();
       if (!workers.length) throw new Error("请至少勾选 1 个参与分工的 Agent");
       const maxSub = Number($("simple-max-subtasks").value || 3);
       lines.push("    type: auto_team");
+      if (state.gitPath === ws && state.isGitRepo && $("simple-isolate-worktrees").checked) {
+        lines.push("    isolate_worktrees: true");
+      }
       lines.push(`    max_subtasks: ${maxSub}`);
       lines.push(`    max_concurrency: ${Math.min(maxSub, 4)}`);
       if (state.harnesses.some((h) => h.id === plat)) {
@@ -803,6 +872,8 @@
   function switchCreateTab(tabName) {
     state.activeCreateTab = tabName;
     $("simple-controls").hidden = tabName !== "simple";
+    if (tabName !== "simple") setOptionsOpen(false);
+    $("simple-budget-tokens").disabled = $("simple-budget-steps").disabled = tabName !== "simple";
     syncRoster();
     for (const name of ["simple", "preset", "yaml"]) {
       const active = name === tabName;
@@ -1252,7 +1323,7 @@
     }
   }
 
-  const views = ["result", "dag", "timeline"];
+  const views = ["result", "diffs", "dag", "timeline"];
   const terminal = new Set(["succeeded", "failed", "cancelled", "rolled_back", "interrupted"]);
   const ticking = new Set(["running", "rolling_back"]);
 
@@ -1276,6 +1347,7 @@
     $("detail-error").hidden = !summary.run.error || showFailure;
     $("guide-banner").hidden = !$("guide-banner").textContent || (showFailure && summary.run.status === "rolled_back");
     if (view === "result") renderResult(summary);
+    if (view === "diffs" && manual) loadRunDiffs();
     if (view === "timeline") renderAttempts(summary);
     if (view === "dag") {
       renderDag(summary);
@@ -1309,6 +1381,104 @@
       `已补偿步骤：${describe(info.compensated_steps)}`,
       `外部步骤（需自行核对）：${describe(info.external_steps)}`,
     ].join("\n");
+  }
+
+  function updateDiffCount(count) {
+    const badge = $("diff-count-badge");
+    badge.textContent = String(count);
+    badge.hidden = !count;
+  }
+
+  async function loadRunDiffs() {
+    const id = state.selectedRunId;
+    if (!id) return;
+    const seq = state.selectSeq;
+    const request = ++state.diffSeq;
+    const current = () => seq === state.selectSeq && request === state.diffSeq;
+    const container = $("diffs-container");
+    if (!container.childElementCount) container.textContent = "正在读取改动…";
+    container.setAttribute("aria-busy", "true");
+    try {
+      const data = await api(`/api/runs/${encodeURIComponent(id)}/diffs`);
+      if (current() && data.run_id === id) renderDiffs(data.diffs || []);
+    } catch (err) {
+      if (!current()) return;
+      updateDiffCount(0);
+      container.replaceChildren(element("p", `读取改动失败：${err.message}`, "alert-banner"));
+    } finally {
+      if (current()) container.removeAttribute("aria-busy");
+    }
+  }
+
+  async function changeWorktree(workerId, action, controls) {
+    const id = state.selectedRunId;
+    const seq = state.selectSeq;
+    if (action === "discard" && !window.confirm(`确定丢弃 ${workerId} 的改动？此操作无法撤销。`)) return;
+    const buttons = controls.querySelectorAll("button");
+    for (const button of buttons) button.disabled = true;
+    try {
+      await api(`/api/runs/${encodeURIComponent(id)}/diffs/${encodeURIComponent(workerId)}/${action}`, { method: "POST" });
+      if (seq !== state.selectSeq) return;
+      showToast(action === "apply" ? "改动已合并" : "改动已丢弃", "check");
+      await loadRunDiffs();
+    } catch (err) {
+      if (seq !== state.selectSeq) return;
+      const conflict = action === "apply" && err.status === 409;
+      showToast(`${conflict ? "合并冲突，请先解决冲突" : "操作失败"}：${err.message}`, "alert", 7500);
+    } finally {
+      for (const button of buttons) button.disabled = false;
+    }
+  }
+
+  function appendDiffStats(parent, added, deleted) {
+    parent.append(element("span", `+${added || 0}`, "diff-added"), element("span", `-${deleted || 0}`, "diff-deleted"));
+  }
+
+  function renderDiffs(diffs) {
+    const container = $("diffs-container");
+    container.replaceChildren();
+    updateDiffCount(diffs.reduce((total, worker) => total + (worker.files?.length || 0), 0));
+    if (!diffs.length) container.append(element("p", "暂无文件改动", "field-hint"));
+    for (const worker of diffs) {
+      const card = element("section", null, "diff-worker-card");
+      const header = element("header");
+      const merged = ["merged", "applied"].includes(worker.status);
+      const discarded = worker.status === "discarded";
+      const status = !worker.is_worktree ? "工作目录" : merged ? "已合并" : discarded ? "已丢弃" : "待合并";
+      header.append(element("strong", worker.worker_id), element("span", status, merged ? "badge succeeded" : "badge"));
+      appendDiffStats(header, worker.total_additions, worker.total_deletions);
+      if (worker.is_worktree && !merged && !discarded && !worker.error) {
+        const controls = element("div", null, "diff-actions");
+        const apply = element("button", "采纳并合并", "btn btn-primary btn-sm");
+        const discard = element("button", "丢弃改动", "btn btn-danger btn-sm");
+        apply.prepend(iconSvg("git-merge"));
+        apply.addEventListener("click", () => changeWorktree(worker.worker_id, "apply", controls));
+        discard.addEventListener("click", () => changeWorktree(worker.worker_id, "discard", controls));
+        controls.append(apply, discard);
+        header.append(controls);
+      }
+      card.append(header);
+      if (worker.error) card.append(element("p", worker.error, "alert-banner"));
+      if (!worker.files?.length && !worker.error) card.append(element("p", "暂无文件改动", "field-hint"));
+      for (const file of worker.files || []) {
+        const details = element("details");
+        const title = element("summary", file.path);
+        title.append(element("span", file.status, "field-hint"));
+        appendDiffStats(title, file.additions, file.deletions);
+        details.append(title);
+        details.addEventListener("toggle", () => {
+          const code = element("pre", null, "diff-code");
+          for (const line of (file.diff || "无可预览的文本差异").split(/\r?\n/)) {
+            const kind = line.startsWith("@@") ? "hunk" : line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "";
+            code.append(element("span", line, `diff-line ${kind}`));
+          }
+          details.append(code);
+        }, { once: true });
+        card.append(details);
+      }
+      if (worker.truncated) card.append(element("p", "改动内容过长，仅显示部分差异。", "field-hint"));
+      container.append(card);
+    }
   }
 
   function renderResult(summary) {
@@ -1395,7 +1565,7 @@
     }
   }
 
-  function renderDetail(summary) {
+  function renderDetail(summary, refreshed = false) {
     const previous = state.selectedSummary?.run.status;
     state.selectedSummary = summary;
     syncRails();
@@ -1408,6 +1578,12 @@
     $("detail-status").replaceChildren(dot, labelStatus(run.status));
     $("detail-status").className = `badge ${run.status}`;
     $("btn-copy-run-id").title = run.id;
+    const parentId = run.context?._parent_run_id;
+    $("parent-run-link").hidden = !parentId;
+    $("parent-run-link").querySelector("span").textContent = parentId ? `续接自 ${parentId}` : "";
+    $("followup-bar").hidden = !["succeeded", "failed", "cancelled", "rolled_back"].includes(run.status);
+    if ((terminal.has(run.status) && (refreshed || previous !== run.status)) ||
+        (refreshed && state.activeView === "diffs")) loadRunDiffs();
     $("detail-workflow-name").textContent = run.workflow_name;
     const pending = approvals.find((a) => a.status === "pending");
     const waiting = run.status === "waiting_approval" && pending;
@@ -1531,6 +1707,11 @@
       $("home-composer").hidden = Boolean(runId);
       $("result-workers").replaceChildren();
       $("result-raw").open = false;
+      $("diffs-container").replaceChildren();
+      $("diffs-container").removeAttribute("aria-busy");
+      updateDiffCount(0);
+      $("followup-input").value = "";
+      $("followup-mode").selectedIndex = 0;
       syncRails();
       $("live-log-body").textContent = "";
       $("workspace").scrollTop = 0;
@@ -1540,12 +1721,43 @@
     try {
       const summary = await api(`/api/runs/${encodeURIComponent(runId)}`);
       if (seq !== state.selectSeq || summary.run.id !== runId) return;
-      renderDetail(summary);
+      renderDetail(summary, true);
       subscribeRunStream(runId, seq);
     } catch (err) {
       if (seq !== state.selectSeq) return;
       if (!state.selectedSummary || err.status === 404) selectRun(null);
       showToast(`读取任务失败：${err.message}`);
+    }
+  }
+
+  async function sendFollowup() {
+    const run = state.selectedSummary?.run;
+    const input = $("followup-input");
+    const prompt = input.value.trim();
+    const button = $("btn-send-followup");
+    if (!run || button.disabled || $("followup-bar").hidden) return;
+    if (!prompt) {
+      input.focus();
+      return showToast("请先输入追问内容");
+    }
+    const seq = state.selectSeq;
+    const mode = $("followup-mode").value;
+    button.disabled = true;
+    input.readOnly = true;
+    try {
+      const resp = await api(`/api/runs/${encodeURIComponent(run.id)}/followup`, {
+        method: "POST", body: JSON.stringify({ prompt, mode }),
+      });
+      if (seq === state.selectSeq) {
+        input.value = "";
+        await selectRun(resp.run_id);
+      }
+      refreshRunListOnly().catch((err) => showToast(err.message));
+    } catch (err) {
+      if (seq === state.selectSeq) showToast(`续接失败：${err.message}`, "alert");
+    } finally {
+      button.disabled = false;
+      input.readOnly = false;
     }
   }
 
@@ -1562,6 +1774,86 @@
     } catch (err) {
       showToast(`操作失败：${err.message}`);
     }
+  }
+
+  function addPlanSubtask(task) {
+    const list = $("plan-edit-list");
+    if (!task) {
+      const used = new Set([...list.children].map((row) => row.dataset.id));
+      let n = 1;
+      while (used.has(`task_${n}`)) n++;
+      task = { id: `task_${n}` };
+    }
+    const row = element("div", null, "field plan-edit-row");
+    row.dataset.id = task.id;
+    const title = element("input");
+    const worker = element("select");
+    const model = element("input");
+    const prompt = element("textarea");
+    const remove = element("button", "×", "btn-ghost");
+    for (const [field, label] of [[title, "子任务标题"], [worker, "执行者"], [model, "模型（可选）"], [prompt, "执行指令"]]) {
+      field.setAttribute("aria-label", label);
+      if (field !== worker) field.placeholder = label;
+    }
+    title.value = task.title || "";
+    prompt.value = task.prompt || "";
+    title.required = prompt.required = true;
+    prompt.rows = 2;
+    model.value = task.model || "";
+    remove.type = "button";
+    remove.setAttribute("aria-label", "移除子任务");
+    remove.addEventListener("click", () => row.remove());
+
+    const workers = [];
+    function addWorker(harness, agent, label) {
+      const index = workers.length;
+      workers.push({ harness, agent });
+      worker.add(new Option(label, String(index)));
+      if (task.harness === harness && (task.agent || "") === agent) worker.selectedIndex = index;
+    }
+    if (!task.harness && task.prompt != null) addWorker(undefined, task.agent || "", task.agent || task.tier || "默认助手");
+    for (const h of state.harnesses) {
+      if (h.installed === false && h.id !== task.harness) continue;
+      const name = PLATFORM_NAMES[h.id] || h.id;
+      addWorker(h.id, "", name);
+      for (const agent of h.agents || []) addWorker(h.id, agent.name, `${name} / ${agent.name}`);
+    }
+    for (const [id, name] of [["llm_local", "本地模型"], ["llm_cloud", "云端模型"]]) {
+      if (!workers.some((w) => w.harness === id)) addWorker(id, "", name);
+    }
+    if (task.harness && !workers.some((w) => w.harness === task.harness && w.agent === (task.agent || ""))) {
+      addWorker(task.harness, task.agent || "", [task.harness, task.agent].filter(Boolean).join(" / "));
+    }
+    const models = element("datalist");
+    models.id = `plan-models-${task.id}`;
+    model.setAttribute("list", models.id);
+    function updateModels() {
+      const selected = workers[worker.selectedIndex];
+      const h = state.harnesses.find((item) => item.id === selected.harness);
+      const agent = h?.agents?.find((item) => item.name === selected.agent);
+      const values = new Set([agent?.model, h?.default_model, ...(h?.available_models || [])]);
+      for (const option of h?.model_options || []) values.add(option.id);
+      if (selected.harness === "llm_local") for (const id of state.ollamaModels) values.add(id);
+      models.replaceChildren();
+      for (const value of values) if (value) models.append(new Option(value, value));
+    }
+    worker.addEventListener("change", () => {
+      model.value = "";
+      updateModels();
+    });
+    updateModels();
+    row.readTask = () => {
+      const selected = workers[worker.selectedIndex];
+      const edited = { ...task, title: title.value.trim(), prompt: prompt.value.trim() };
+      if (selected.harness) edited.harness = selected.harness;
+      if (selected.harness !== task.harness) delete edited.tier;
+      edited.agent = selected.agent || undefined;
+      edited.model = model.value.trim() || undefined;
+      return edited;
+    };
+    row.append(title, worker, model, remove, prompt, models);
+    list.append(row);
+    return title;
   }
 
   function installDialogClosedByFallback() {
@@ -1684,8 +1976,18 @@
         let ctx = {};
         let customId = null;
         if (state.activeCreateTab === "simple") {
+          const path = $("simple-workspace").value.trim() || state.workspaceRoot;
+          if (state.dispatchMode === "auto_team") {
+            clearTimeout(gitInputTimer);
+            const check = state.gitPath === path ? state.gitCheck : checkWorkspaceGit(path);
+            await check;
+            if (seq !== state.selectSeq || state.activeCreateTab !== "simple") return;
+            if (check !== state.gitCheck || path !== ($("simple-workspace").value.trim() || state.workspaceRoot)) {
+              throw new Error("工作目录已变更，请重新执行");
+            }
+          }
           yamlText = buildSimpleWorkflowYaml();
-          rememberWorkspace($("simple-workspace").value.trim() || state.workspaceRoot);
+          rememberWorkspace(path);
         } else if (state.activeCreateTab === "preset") {
           const found = state.presets.find((p) => p.id === $("preset-select").value);
           yamlText = found ? found.yaml : $("workflow-yaml").value;
@@ -1714,6 +2016,19 @@
 
     // HITL Approval modal
     const approvalDialog = $("approval-dialog");
+    const approve = approvalDialog.querySelector('button[value="approve"]');
+    let plan = null;
+    let editedPlan = null;
+    $("btn-add-plan-subtask").addEventListener("click", () => addPlanSubtask().focus());
+    approvalDialog.querySelector("form").addEventListener("submit", (event) => {
+      if (event.submitter !== approve || !plan) return;
+      const subtasks = [...$("plan-edit-list").children].map((row) => row.readTask());
+      if (!subtasks.length || subtasks.some((task) => !task.title || !task.prompt)) {
+        event.preventDefault();
+        return showToast("请至少保留一个子任务，并填写标题和执行指令");
+      }
+      editedPlan = { ...plan, strategy: $("plan-edit-strategy").value.trim(), subtasks };
+    });
     $("btn-open-approval").addEventListener("click", () => {
       const pending = state.selectedSummary?.approvals?.find((a) => a.status === "pending");
       if (!pending) return;
@@ -1732,6 +2047,19 @@
       approvalDialog.dataset.node = pending.node_id;
       $("approval-node").textContent = pending.node_id;
       $("approval-summary").textContent = pending.action_summary;
+      plan = pending.node_id.endsWith("::plan") ? [...state.selectedSummary.attempts].reverse().find((attempt) =>
+        attempt.node_id === pending.node_id && attempt.status === "succeeded" && Array.isArray(attempt.output?.subtasks)
+      )?.output : null;
+      editedPlan = null;
+      $("approval-plan-editor").hidden = !plan;
+      $("approval-summary").hidden = Boolean(plan);
+      approvalDialog.classList.toggle("is-plan-edit", Boolean(plan));
+      approve.textContent = plan ? "按此方案继续执行" : "同意并继续执行";
+      $("plan-edit-list").replaceChildren();
+      if (plan) {
+        $("plan-edit-strategy").value = plan.strategy || "";
+        for (const task of plan.subtasks) addPlanSubtask(task);
+      }
       $("approval-comment").value = "";
       approvalDialog.showModal();
     });
@@ -1746,6 +2074,7 @@
       }
       await runAction(choice, choice === "approve" ? "已同意，任务继续执行中…" : "已拒绝，请查看执行记录和回滚详情", {
         comment: $("approval-comment").value.trim() || null,
+        ...(choice === "approve" && editedPlan ? { edited_plan: editedPlan } : {}),
         resume: true,
       });
     });
@@ -2280,6 +2609,12 @@
         $(`vtab-${next}`).focus();
       });
     }
+    $("btn-refresh-diffs").addEventListener("click", loadRunDiffs);
+    $("parent-run-link").addEventListener("click", () => {
+      const parentId = state.selectedSummary?.run.context?._parent_run_id;
+      if (parentId) selectRun(parentId);
+    });
+    $("btn-send-followup").addEventListener("click", sendFollowup);
     $("btn-copy-run-id").addEventListener("click", () => copyText(state.selectedRunId));
     $("btn-copy-result").addEventListener("click", (event) => copyText(state.resultText, event.currentTarget));
     $("btn-copy-log").addEventListener("click", (event) => {
@@ -2312,6 +2647,9 @@
       if (dialog && key === "enter") {
         event.preventDefault();
         if (!event.repeat) dialog.querySelector("form").requestSubmit(dialog.querySelector("button[type=submit].btn-primary"));
+      } else if (!dialog && key === "enter" && event.target === $("followup-input")) {
+        event.preventDefault();
+        if (!event.repeat) $("btn-send-followup").click();
       } else if (!dialog && key === "enter" && !$("home-composer").hidden) {
         event.preventDefault();
         if (!event.repeat) $("btn-start-task").click();

@@ -4,8 +4,13 @@ Lightweight, CLI-first & macOS Desktop **Durable Multi-Agent Runtime** built in 
 
 > Run multi-agent workflows across your local coding harnesses (`Antigravity / agy`, `Codex`, `Claude Code`, `Gemini CLI`, `OpenCode`, `Aider`, `Cursor`, `Goose`) and OpenAI-compatible models (Ollama & cloud) with atomic SQLite checkpoints, real `SIGKILL` crash recovery, Human-in-the-Loop approvals, and reverse Saga rollback.
 
-## Highlights (v1.1.0)
+## Highlights (v1.2.0)
 
+- **Parallel Git Worktree Isolation (`isolate_worktrees`)**: Automatically isolates concurrent `auto_team` and `parallel` workers in detached `git worktree` sandboxes so multiple coding agents never collide on the same files — and discarded/rolled-back runs leave your main repo 100% clean.
+- **Built-In Diff Review & 1-Click Merge/Discard (`文件改动`)**: Inspect colorized per-worker unified diffs right inside the desktop app with safe conflict checking, then apply cleanly into your repo or discard the worktree in one click.
+- **Editable Plan Approval (HITL State Editing)**: When `require_plan_approval: true` pauses an `auto_team` run after decomposition, edit subtask titles, prompts, assigned agents/models, or add/remove subtasks directly in the approval modal before dispatching workers.
+- **Multi-Turn Follow-Up Chaining (`继续追问 / 接着改`)**: Continue directly from any completed/stopped run with a single follow-up prompt that inherits workspace, settings, and a concise prior summary.
+- **Auto Verification Self-Repair Loop & Budget Guardrails**: Configure an optional `verify_command` (e.g. `pytest -q`, `npm test`) so failed checks automatically feed error output back to the responsible worker for targeted repair, plus `budget.max_total_tokens` / `budget.max_steps` cutoffs to prevent runaway loops.
 - **Auto Multi-Agent Team (`type: auto_team`)**: Give a single plain-language goal — a Planner decomposes it into parallel subtasks, dispatches them concurrently across your selected local agents/models, and synthesizes the final report. Supports optional Plan Approval and **selective retry of failed workers** without re-running succeeded branches.
 - **3-Pane Native macOS Workbench (`AgentRT.app`)**:
   - **Inline Command Composer** directly on the home canvas (zero modal wall, native macOS folder picker, saved team presets, 1-click platform/agent/model selection).

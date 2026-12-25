@@ -73,6 +73,9 @@ class NodeSpec(BaseModel):
     type: Literal["llm", "tool", "human_gate", "router", "parallel", "agent", "harness", "auto_team"]
     branches: list[str] = Field(default_factory=list)
     max_concurrency: int = Field(default=4, ge=1, le=32)
+    isolate_worktrees: bool = False
+    verify_command: list[str] | str | None = None
+    verify_max_retries: int = Field(default=1, ge=0, le=3)
     retry: RetrySpec = Field(default_factory=RetrySpec)
     requires_approval: bool = False
     approval_summary: str | None = None
@@ -134,9 +137,15 @@ class NodeSpec(BaseModel):
         return self
 
 
+class BudgetSpec(BaseModel):
+    max_total_tokens: int | None = Field(default=None, ge=1)
+    max_steps: int | None = Field(default=None, ge=1)
+
+
 class WorkflowSpec(BaseModel):
     name: str
     entry: str
+    budget: BudgetSpec | None = None
     rollback_on_failure: bool = True
     models: dict[str, ModelEndpointSpec] = Field(default_factory=dict)
     routing: RoutingPolicySpec = Field(default_factory=RoutingPolicySpec)
